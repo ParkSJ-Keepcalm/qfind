@@ -30,6 +30,8 @@ pub const ABOUT: usize = 482;
 pub const HIGHLIGHT: usize = 484;
 pub const STARTUP: usize = 485;
 pub const HISTORY: usize = 486;
+pub const TOP: usize = 488;
+pub const FREQUENT: usize = 489;
 pub const ERASE: usize = 487;
 pub const RECENT: usize = 500;
 pub const ALL: usize = 483;
@@ -106,6 +108,7 @@ pub fn build_menu(drives: &[DriveState]) -> HMENU {
         }
         add(sub(search, "최근 검색"), ERASE, "기록 지우기");
         add(search, HISTORY, "검색 기록 저장");
+        add(search, FREQUENT, "자주 연 파일을 위에 표시");
         let view = sub(bar, "보기(&V)");
         group(sub(view, "글자 크기"), FONT, &["작게", "보통", "크게"]);
         group(sub(view, "줄 간격"), SPACE, &["촘촘하게", "보통"]);
@@ -116,8 +119,10 @@ pub fn build_menu(drives: &[DriveState]) -> HMENU {
         add(sort, 0, "");
         add(sort, DESC, "내림차순");
         add(view, HIGHLIGHT, "찾은 글자 강조");
+        add(view, TOP, "항상 위\tCtrl+T");
         let tools = sub(bar, "도구(&T)");
         add(tools, ID_RESCAN, "클라우드 드라이브 지금 다시 읽기\tF5");
+        add(tools, ID_LIVE, "클라우드 실시간 반영");
         add(tools, STARTUP, "윈도우 시작 시 자동 실행");
         add(tools, CONFIG, "설정 폴더 열기");
         let help = sub(bar, "도움말(&H)");
@@ -156,7 +161,11 @@ pub fn sync_controls(u: &Ui) {
         radio(sort, SORT, 5, s.sort);
         check(sort, DESC, s.descending);
         check(view, HIGHLIGHT, s.highlight);
+        panel::sync(u, &s);
+        check(view, TOP, s.top);
+        check(search, FREQUENT, s.frequent);
         check(search, HISTORY, s.history);
+        check(GetSubMenu(bar, 3), ID_LIVE, s.cloud_live);
         check(view, PANEL, s.panel);
         for i in 1..5 {
             check(GetSubMenu(view, 2), COLUMN + i, s.hidden & (1 << i) == 0)
@@ -264,6 +273,24 @@ pub fn attach_icons(u: &Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn intersection() {
+        use qfind_core::{
+            query::Query,
+            segment::{Segment, NONE},
+        };
+        let mut seg = Segment::new(2);
+        let i = seg.push("계획.hwp", NONE, 0, 1000, 0).unwrap();
+        let mut settings = Settings::default();
+        settings.filters = 1;
+        let panel = filtered(String::new(), &settings).0;
+        for (typed, expected) in [("folder:", false), ("*.pdf", false), ("*.pdf|*.hwp", true), ("ㄱㅎ", true)] {
+            let mut query = Query::parse(typed);
+            query.add(&panel, SearchOptions::default(), false, false);
+            assert_eq!(query.matches(&seg, i), expected);
+        }
+    }
+
     #[test]
     fn filter_combinations() {
         let mut s = Settings::default();

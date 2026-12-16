@@ -5,11 +5,28 @@ use crate::model::{Shared, WM_RESULTS};
 use qfind_core::search::Index;
 
 /// Files among `hits` whose extension the content worker can read.
-fn candidates(index: &Index, hits: &[Hit]) -> Vec<Candidate> {
+fn candidates(
+    index: &Index,
+    hits: &[Hit],
+    alternatives: &[(usize, Query)],
+    groups: usize,
+) -> (Vec<Candidate>, Vec<Hit>, usize) {
+    let mut ready = vec![];
+    let mut count = 0;
     let mut out = Vec::new();
     for &h in hits {
         let Some(seg) = index.seg(h.drive()) else { continue };
         let idx = h.idx();
+        let mut satisfied = vec![];
+        for (i, q) in alternatives {
+            if q.matches(seg, idx) {
+                satisfied.push(*i)
+            }
+        }
+        if satisfied.len() == groups {
+            ready.push(h);
+            continue;
+        }
         if seg.is_dir(idx) {
             continue;
         }
@@ -18,14 +35,14 @@ fn candidates(index: &Index, hits: &[Hit]) -> Vec<Candidate> {
         if name.len() == ext.len() || !content::EXTS.iter().any(|e| e.as_bytes() == ext) {
             continue;
         }
-        if out.len() > content::MAX_CANDIDATES {
-            out.push(Candidate { hit: h, path: String::new(), size: 0, mtime: 0 });
-            continue; // only counting now
+        count += 1;
+        if count > content::MAX_CANDIDATES {
+            continue;
         }
         let Some(path) = seg.display_path(idx) else { continue };
-        out.push(Candidate { hit: h, path, size: seg.size(idx), mtime: seg.mtime(idx) });
+        out.push(Candidate { hit: h, satisfied, path, size: seg.size(idx), mtime: seg.mtime(idx) });
     }
-    out
+    (out, ready, count)
 }
 use qfind_core::query::{Query, SearchOptions};
 use qfind_core::search::{self, Hit, SortBy};
@@ -39,6 +56,11 @@ pub struct Request {
     pub text: String,
     pub mask: u32,
     pub sort: usize,
+    pub filters: String,
+    pub paths: bool,
+    pub exact: bool,
+    pub body: bool,
+    pub frequent: bool,
     pub folders: Option<String>,
     pub descending: bool,
     pub opts: SearchOptions,
@@ -49,12 +71,14 @@ pub struct Results {
     pub hits: Vec<Hit>,
     /// Index version the hits were computed against.
     pub version: u64,
+    pub generations: [u64; 26],
     pub millis: f64,
     /// Shown in the status bar (content search summary or advice).
     pub note: Option<String>,
 }
 
 pub struct Searcher {
+    pub opens: std::sync::LazyLock<Mutex<crate::opens::Opens>>,
     pending: Mutex<Option<Request>>,
     wake: Condvar,
     cancel: AtomicBool,
@@ -64,6 +88,7 @@ pub struct Searcher {
 impl Searcher {
     pub fn start(shared: Arc<Shared>) -> Arc<Searcher> {
         let s = Arc::new(Searcher {
+            opens: std::sync::LazyLock::new(|| Mutex::new(crate::opens::Opens::load())),
             pending: Mutex::new(None),
             wake: Condvar::new(),
             cancel: AtomicBool::new(false),
@@ -98,9 +123,16 @@ impl Searcher {
                 p.take().unwrap()
             };
             let t = Instant::now();
-            let (rest, needles) = content::split_query(&req.text);
-            let q = Query::parse_with(&rest, req.opts);
+            let (rest, needles) =
+                if req.body { qfind_core::query::body_words(&req.text, true) } else { content::split_query(&req.text) };
+            let parse = |filters: &str| {
+                let mut q = Query::with_modes(&rest, req.opts, req.paths, req.exact);
+                q.add(filters, req.opts, false, false);
+                q
+            };
+            let q = parse(&req.filters);
             let index = shared.index.read().unwrap_or_else(|e| e.into_inner());
+            let generations = index.generations();
             let version = shared.version.load(Ordering::Acquire);
             let Ok(mut hits) = search::search(&index, &q, req.mask, &self.cancel) else { continue };
             if self.cancel.load(Ordering::Relaxed) {
@@ -108,7 +140,7 @@ impl Searcher {
             }
             // ext: excludes directories. Only a mixed selection needs a second, disjoint query.
             if let Some(text) = req.folders {
-                let folders = Query::parse_with(&content::split_query(&text).0, req.opts);
+                let folders = parse(&text);
                 let Ok(extra) = search::search(&index, &folders, req.mask, &self.cancel) else { continue };
                 hits.extend(extra);
             }
@@ -130,13 +162,19 @@ impl Searcher {
             }
             let mut note = None;
             if !needles.is_empty() {
-                let cands = candidates(&index, &hits);
+                let alternatives = needles
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, g)| !g.names.is_empty())
+                    .map(|(i, g)| (i, Query::with_modes(&g.names, req.opts, req.paths, req.exact)))
+                    .collect::<Vec<_>>();
+                let (cands, ready, count) = candidates(&index, &hits, &alternatives, needles.len());
                 drop(index);
-                if cands.len() > content::MAX_CANDIDATES {
-                    hits.clear();
+                if count > content::MAX_CANDIDATES {
+                    hits = ready;
                     note = Some(format!(
                         "내용을 볼 문서가 {}개라 너무 많습니다. ext:hwp나 폴더 이름을 함께 적어 좁혀 주세요",
-                        cands.len()
+                        count
                     ));
                 } else {
                     // Tell the user something is happening: this can take seconds.
@@ -145,12 +183,18 @@ impl Searcher {
                         id: req.id,
                         hits: Vec::new(),
                         version,
+                        generations,
                         millis: 0.0,
                         note: Some(format!("문서 {n}개 안을 찾는 중…")),
                     });
                     shared.post(WM_RESULTS);
                     let Some(o) = content.filter(cands, &needles, &self.cancel) else { continue };
-                    hits = o.hits;
+                    if ready.is_empty() {
+                        hits = o.hits
+                    } else {
+                        let keep = ready.into_iter().chain(o.hits).collect::<std::collections::HashSet<_>>();
+                        hits.retain(|h| keep.contains(h));
+                    }
                     let mut text = format!("문서 {}개 안을 찾음", o.checked);
                     if o.skipped_cloud > 0 {
                         text.push_str(&format!(", 내려받지 않은 클라우드 문서 {}개는 건너뜀", o.skipped_cloud));
@@ -166,8 +210,15 @@ impl Searcher {
             if self.cancel.load(Ordering::Relaxed) {
                 continue;
             }
+            if req.frequent && req.sort == 0 && !req.descending && hits.len() > 1 {
+                let opens = self.opens.lock().unwrap();
+                let index = shared.index.read().unwrap_or_else(|e| e.into_inner());
+                if version == shared.version.load(Ordering::Acquire) {
+                    opens.rank(&index, &mut hits)
+                }
+            }
             let millis = t.elapsed().as_secs_f64() * 1000.0;
-            *self.done.lock().unwrap() = Some(Results { id: req.id, hits, version, millis, note });
+            *self.done.lock().unwrap() = Some(Results { id: req.id, hits, version, generations, millis, note });
             shared.post(WM_RESULTS);
         }
     }
@@ -196,4 +247,22 @@ fn sort_keys_are_folded_extensions() {
     assert_eq!(key(dir), None);
     assert_eq!(key(file), Some(&b"pdf"[..]));
     assert_eq!(key(plain), Some(&b""[..]));
+}
+
+#[test]
+fn names_can_satisfy_body_alternatives() {
+    use qfind_core::segment::{Segment, NONE};
+    let mut s = Segment::new(2);
+    let mut hits = vec![];
+    for name in ["보고서.jpg", "계획.pdf", "그림.jpg"] {
+        hits.push(Hit::new(2, s.push(name, NONE, 0, 1, 1).unwrap()).unwrap());
+    }
+    let mut index = Index::default();
+    index.put(s);
+    let (rest, groups) = content::split_query("ㅂㄱㅅ | content:평가");
+    assert!(rest.is_empty());
+    let (pending, ready, count) = candidates(&index, &hits, &[(0, Query::parse(&groups[0].names))], groups.len());
+    assert_eq!(count, 1);
+    assert_eq!(pending[0].hit, hits[1]);
+    assert_eq!(ready, [hits[0]]);
 }

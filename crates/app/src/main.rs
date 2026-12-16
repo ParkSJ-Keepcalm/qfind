@@ -6,13 +6,17 @@
 
 #![windows_subsystem = "windows"]
 
+mod actions;
+mod cloud;
+mod content;
 mod drag;
 mod highlight;
 mod history;
+mod opens;
+mod panel;
 mod startup;
-mod cloud;
-mod content;
 mod view;
+mod watch;
 use view::*;
 mod model;
 mod searcher;
@@ -51,6 +55,7 @@ const ID_CHIP: usize = 200; // + drive number
 const ID_RULE_A: usize = 300;
 const ID_RULE_B: usize = 301;
 const ID_RULE_C: usize = 302;
+const ID_LIVE: usize = 311;
 const ID_RESCAN: usize = 310;
 const ID_EXIT: usize = 320;
 const ID_HELP: usize = 330;
@@ -58,6 +63,7 @@ const ID_OPEN: usize = 340;
 const ID_OPEN_FOLDER: usize = 341;
 const ID_COPY_PATH: usize = 342;
 const ID_COPY_NAME: usize = 343;
+const ID_PROPERTIES: usize = 344;
 const TIMER_REFRESH: usize = 1;
 const HOTKEY_SHOW: i32 = 1;
 
@@ -98,6 +104,9 @@ struct Ui {
     /// Id of the newest request; results with another id are dropped.
     req_id: Cell<u64>,
     filters: Vec<HWND>,
+    panel: Vec<panel::Control>,
+    body: Cell<bool>,
+    rename: RefCell<Option<(HWND, Hit, String)>>,
     all: HWND,
     types: RefCell<Types>,
     note: RefCell<Option<String>>,
@@ -111,6 +120,7 @@ struct Ui {
     displayed: RefCell<String>,
     /// Version of the index our current hits were computed from.
     hits_version: Cell<u64>,
+    generations: Cell<[u64; 26]>,
     last_refresh: Cell<Instant>,
     last_typed: Cell<Instant>,
     last_millis: Cell<f64>,
@@ -135,8 +145,9 @@ fn main() {
             if arg == "--cleanup-user" {
                 let Some(base) = std::env::var_os("APPDATA") else { std::process::exit(2) };
                 let dir = std::path::PathBuf::from(base).join("qfind");
-                if !dir.is_absolute() || std::fs::remove_dir_all(dir)
-                    .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
+                if !dir.is_absolute()
+                    || std::fs::remove_dir_all(dir).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+                {
                     std::process::exit(2);
                 }
             } else if !settings::path().is_file() {
@@ -189,6 +200,7 @@ fn main() {
     }
     let shared = Arc::new(Shared::new(states.clone()));
     let searcher = Searcher::start(shared.clone());
+    shared.cloud_live.store(settings.cloud_live, Ordering::Release);
     let (rescan_tx, rescan_rx) = mpsc::channel();
 
     let ole = unsafe { windows_sys::Win32::System::Ole::OleInitialize(null()) >= 0 };
@@ -222,8 +234,7 @@ fn main() {
         }
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            if (msg.message == WM_KEYDOWN
-                || (msg.message == WM_SYSKEYDOWN && msg.wParam == VK_DOWN as usize && msg.lParam & (1 << 29) != 0))
+            if (msg.message == WM_KEYDOWN || (msg.message == WM_SYSKEYDOWN && msg.lParam & (1 << 29) != 0))
                 && handle_key(&msg)
             {
                 continue;
@@ -255,7 +266,7 @@ fn create_window(
         let inst = GetModuleHandleW(null());
         let icc = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES,
+            dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_DATE_CLASSES,
         };
         InitCommonControlsEx(&icc);
         let class = w(CLASS);
@@ -333,7 +344,7 @@ fn create_window(
         for (i, (label, _)) in FILTERS.iter().enumerate() {
             filters.push(child("BUTTON", label, BS_AUTOCHECKBOX as u32, FILTER + i));
         }
-        filters.push(child("BUTTON", "모두 해제", 0, CLEAR));
+        let panel = panel::create(hwnd, child, &filters, &settings);
         let all = child("BUTTON", "전체", 0, ALL);
         let [left, top, right, bottom] = settings.window;
         if (350..=32767).contains(&right.saturating_sub(left)) && (200..=32767).contains(&bottom.saturating_sub(top)) {
@@ -360,6 +371,9 @@ fn create_window(
             hits: RefCell::new(Vec::new()),
             req_id: Cell::new(0),
             filters,
+            panel,
+            body: Cell::new(false),
+            rename: RefCell::default(),
             all,
             types: RefCell::new(Types::new()),
             note: RefCell::new(None),
@@ -369,6 +383,7 @@ fn create_window(
             ole,
             icons_attached: Cell::new(false),
             hits_version: Cell::new(0),
+            generations: Cell::default(),
             last_refresh: Cell::new(now),
             last_typed: Cell::new(now - Duration::from_secs(60)),
             last_millis: Cell::new(0.0),
@@ -378,6 +393,9 @@ fn create_window(
         add_columns(&u);
         apply_dpi(&u);
         sync_controls(&u);
+        if u.settings.borrow().top {
+            always_on_top(&u, true)
+        }
         update_sort_arrow(&u);
         add_tray(hwnd);
         // Ctrl+Alt+F brings the window up from anywhere.
@@ -438,7 +456,7 @@ fn apply_dpi(u: &Ui) {
         u.font.set(font);
         for h in [u.edit, u.list, u.status, u.all]
             .into_iter()
-            .chain(u.filters.iter().copied())
+            .chain(u.panel.iter().map(|c| c.hwnd))
             .chain(u.chips.iter().map(|c| c.1))
         {
             SendMessageW(h, WM_SETFONT, if h == u.list && !row.is_null() { row } else { font } as usize, 1);
@@ -480,14 +498,10 @@ fn layout(u: &Ui) {
         MoveWindow(u.all, x, y, scale(u, 48), ch, 1);
         let ly = y + ch + scale(u, 6);
         let panel = u.settings.borrow().panel;
-        let pw = if panel { scale(u, 130) } else { 0 };
+        let pw = if panel { scale(u, font_px(u) * 22 + 48) } else { 0 };
         let height = (rc.bottom - sh - ly).max(0);
         MoveWindow(u.list, 0, ly, (rc.right - pw).max(0), height, 1);
-        let step = (ch + scale(u, 4)).min(height / 11);
-        for (i, &b) in u.filters.iter().enumerate() {
-            MoveWindow(b, rc.right - pw + m, ly + i as i32 * step, (pw - 2 * m).max(0), step.min(ch), 1);
-            ShowWindow(b, if panel { SW_SHOWNA } else { SW_HIDE });
-        }
+        panel::layout(u, rc.right - pw + m, ly, (pw - 2 * m).max(0), height);
         update_status(u);
     }
 }
@@ -503,10 +517,13 @@ fn drive_mask(u: &Ui) -> u32 {
 }
 
 fn edit_text(u: &Ui) -> String {
+    control_text(u.edit)
+}
+fn control_text(edit: HWND) -> String {
     unsafe {
-        let n = GetWindowTextLengthW(u.edit).max(0) as usize;
+        let n = GetWindowTextLengthW(edit).max(0) as usize;
         let mut buf = vec![0u16; n + 1];
-        let got = GetWindowTextW(u.edit, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+        let got = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
         String::from_utf16_lossy(&buf[..got])
     }
 }
@@ -524,11 +541,16 @@ fn run_search(u: &Ui, new_query: bool) {
         }
     }
     let s = u.settings.borrow();
-    let (text, folders, impossible) = filtered(edit_text(u), &s);
+    let (filters, folders, impossible) = filtered(panel::restrictions(u, &s), &s);
     u.last_refresh.set(Instant::now());
     u.searcher.submit(Request {
         id,
-        text,
+        text: edit_text(u),
+        filters,
+        paths: s.paths,
+        exact: s.exact,
+        body: u.body.get(),
+        frequent: s.frequent,
         folders,
         mask: if impossible { 0 } else { drive_mask(u) },
         sort: s.sort,
@@ -573,10 +595,13 @@ fn defer_for_selection(u: &Ui) -> bool {
     false
 }
 fn on_index_changed(u: &Ui) {
+    if u.rename.borrow().is_some() {
+        return;
+    }
     if defer_for_selection(u) {
         return;
     }
-    if !content::split_query(&edit_text(u)).1.is_empty() {
+    if u.body.get() || !content::split_query(&edit_text(u)).1.is_empty() {
         return;
     }
     let delay = refresh_delay(u.last_refresh.get().elapsed(), u.last_typed.get().elapsed(), u.hits.borrow().len());
@@ -598,6 +623,9 @@ fn on_results(u: &Ui) {
     if r.id != u.req_id.get() {
         return; // an older request finished just before its cancel
     }
+    if u.rename.borrow().is_some() {
+        return;
+    }
     if defer_for_selection(u) {
         return;
     }
@@ -609,10 +637,15 @@ fn on_results(u: &Ui) {
             *u.displayed.borrow_mut() = query;
         }
     }
-    let selected = if fresh { None } else { selected_hit(u) };
+    let selected = if fresh {
+        None
+    } else {
+        selected_hit(u).filter(|h| u.generations.get()[h.drive() as usize] == r.generations[h.drive() as usize])
+    };
     let count = r.hits.len();
     u.last_millis.set(r.millis);
     u.hits_version.set(r.version);
+    u.generations.set(r.generations);
     *u.note.borrow_mut() = r.note;
     if count > 0 && !u.icons_attached.get() {
         attach_icons(u)
@@ -776,8 +809,30 @@ fn open_selected(u: &Ui, folder: bool) {
             let args = w(&format!("/select,\"{path}\""));
             ShellExecuteW(u.hwnd, w("open").as_ptr(), w("explorer.exe").as_ptr(), args.as_ptr(), null(), SW_SHOWNORMAL);
         } else {
-            ShellExecuteW(u.hwnd, w("open").as_ptr(), w(&path).as_ptr(), null(), null(), SW_SHOWNORMAL);
+            if ShellExecuteW(u.hwnd, w("open").as_ptr(), w(&path).as_ptr(), null(), null(), SW_SHOWNORMAL) as usize > 32
+            {
+                u.searcher.opens.lock().unwrap().record(path);
+            }
         }
+    }
+}
+
+/// Explorer's Properties dialog for the selected item (Alt+Enter).
+/// The dialog is modeless and owned by the shell, so this returns at once.
+fn show_properties(u: &Ui) {
+    let Some(h) = selected_hit(u) else { return };
+    let Some(path) = full_path(u, h) else { return };
+    let file = w(&path);
+    let verb = w("properties");
+    unsafe {
+        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_INVOKEIDLIST;
+        info.hwnd = u.hwnd;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = file.as_ptr();
+        info.nShow = SW_SHOWNORMAL;
+        ShellExecuteExW(&mut info);
     }
 }
 
@@ -822,6 +877,10 @@ fn context_menu(u: &Ui) {
         AppendMenuW(m, MF_SEPARATOR, 0, null());
         AppendMenuW(m, MF_STRING, ID_COPY_PATH, w("전체 경로 복사\tCtrl+C").as_ptr());
         AppendMenuW(m, MF_STRING, ID_COPY_NAME, w("이름 복사").as_ptr());
+        AppendMenuW(m, MF_SEPARATOR, 0, null());
+        AppendMenuW(m, MF_STRING, actions::RENAME, w("이름 바꾸기\tF2").as_ptr());
+        AppendMenuW(m, MF_STRING, actions::DELETE, w("삭제\tDelete").as_ptr());
+        AppendMenuW(m, MF_STRING, ID_PROPERTIES, w("속성\tAlt+Enter").as_ptr());
         let mut pt: POINT = std::mem::zeroed();
         GetCursorPos(&mut pt);
         let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, u.hwnd, null());
@@ -891,18 +950,40 @@ fn remove_tray(hwnd: HWND) {
     }
 }
 
-const HELP: &str = "검색 문법\n\n\
-여러 낱말: 모두 들어 있는 것 (가정 통신문)\n\
-초성: ㄱㅈㅌㅅㅁ → 가정통신문\n\
-!낱말: 빼기 (!임시)\n\
-\"정확히\": 따옴표 안은 글자 그대로 찾기\n\
-ext:pdf;hwp  /  !ext:tmp: 확장자\n\
-folder: / file:   폴더만 / 파일만\n\
-content:낱말 (또는 내용:낱말): hwp·hwpx·pdf·txt 안에서 찾기\n\
-폴더 이름까지 검색: \\ 넣기 (2학년\\평가)\n\n\
-검색창 Enter 목록 이동 · 목록 Enter 열기 · Ctrl+Enter 폴더 열기 · Ctrl+C 경로 복사\n\
-F4 또는 Alt+↓ 최근 검색 · Ctrl+↑/↓ 검색 기록 이동\n\
-Esc 창 숨기기 · Ctrl+Alt+F 어디서나 창 열기";
+const HELP: &str = r#"클릭으로 하기                                      직접 입력하기
+검색칸에 이름 또는 초성 쓰기                 가정 통신문  /  ㄱㅈㅌㅅ
+검색 → 초성 규칙에서 시작 위치 선택       학교 ㄱㅈ|계획 (학교와 둘 중 하나)
+오른쪽 → 또는 / 여러 글자 / 한 글자         보고서|계획서  /  보고*.hwp  /  제?회.*
+파일 종류 여러 개 체크 / 확장자 제외       *.hwp | *.hwpx  /  ext:pdf;hwp  /  !ext:tmp
+찾을 대상 → 파일만 / 폴더만                  file:  /  folder:
+폴더 경로까지 검색 / 제외할 낱말            2학년\평가  /  !임시 !사본
+정확히 일치 (초성 변환 끄기)                 "ㄱㅈ"  /  "학교 계획"
+문서 내용도 검색 (다시 시작하면 꺼짐)     content:평가  /  내용:평가
+한글·PDF·텍스트는 느릴 수 있어요. 3,000개 이하로 좁히세요. 미다운로드 문서는 건너뜁니다.
+수정한 날짜 → 오늘 / 어제 / 최근 7일       dm:today  /  dm:yesterday  /  dm:last7days
+이번 주 / 이번 달 / 올해                         dm:thisweek  /  dm:thismonth  /  dm:thisyear
+기간 지정 → 달력 두 개 (양 끝 포함)         dm:2026-12-01..2026-12-16  /  dm:2026-12-01
+dm: 대신 datemodified: 또는 date-modified:도 됩니다.
+크기 → 범위·초과·미만과 단위 선택 후 넣기   size:1mb..10mb  /  size:>100mb  /  size:<1kb
+● 조건과 검색칸은 모두 적용됩니다. 날짜·크기가 0이면 해당 조건에서 빠집니다. 필터 초기화로 해제하세요.
+검색 → 최근 검색 (F4, Alt+↓, Ctrl+↑/↓) → 기록 지우기에서 열기 기록도 지울 수 있습니다.
+검색 → 자주 연 파일을 위에 표시 (이름 오름차순 앞 2,000개) · 보기 → 항상 위 (Ctrl+T)
+검색칸 선택 F3 / Ctrl+F / Alt+D · Enter로 목록 이동 · 더블클릭 또는 Enter로 열기
+경로 더블클릭 Ctrl+Enter · 우클릭 → 속성 Alt+Enter / 경로 복사 Ctrl+C 또는 Ctrl+Shift+C
+목록에서 끌어 놓기 · 우클릭 → 이름 바꾸기 F2 / 삭제 Delete (휴지통) · Shift+Delete 영구 삭제
+창 닫기 Esc / Ctrl+W · 어디서나 Ctrl+Alt+F · 도구 → 클라우드 실시간 반영 / 다시 읽기 F5"#;
+
+unsafe fn always_on_top(u: &Ui, on: bool) {
+    SetWindowPos(
+        u.hwnd,
+        if on { HWND_TOPMOST } else { HWND_NOTOPMOST },
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+    );
+}
 
 fn on_command(u: &Ui, id: usize, code: u32) {
     match id {
@@ -911,7 +992,47 @@ fn on_command(u: &Ui, id: usize, code: u32) {
             run_search(u, true)
         }
         RECENT..=549 => history::choose(u, id),
-        ERASE => history::clear(u),
+        ERASE => unsafe {
+            history::clear(u);
+            if MessageBoxW(
+                u.hwnd,
+                w("자주 연 파일 기록도 지울까요?").as_ptr(),
+                w("검색 기록 지우기").as_ptr(),
+                MB_YESNO | MB_ICONQUESTION,
+            ) == IDYES
+            {
+                if !u.searcher.opens.lock().unwrap().clear() {
+                    MessageBoxW(
+                        u.hwnd,
+                        w("열기 기록을 지울 수 없습니다.").as_ptr(),
+                        w("qfind").as_ptr(),
+                        MB_ICONWARNING,
+                    );
+                }
+                run_search(u, false)
+            }
+        },
+        TOP | FREQUENT => {
+            let mut s = u.settings.borrow_mut();
+            if id == TOP {
+                s.top = !s.top
+            } else {
+                s.frequent = !s.frequent
+            }
+            let top = s.top;
+            s.save();
+            drop(s);
+            if id == TOP {
+                unsafe { always_on_top(u, top) }
+            } else {
+                run_search(u, true)
+            }
+            sync_controls(u);
+        }
+        actions::RENAME => actions::begin(u),
+        actions::DELETE => actions::delete(u, false),
+        actions::EDITOR if code == EN_KILLFOCUS => actions::finish(u, false),
+        600..=670 => unsafe { panel::command(u, id, code) },
         STARTUP => {
             if !startup::set(!startup::enabled()) {
                 unsafe {
@@ -1024,6 +1145,14 @@ fn on_command(u: &Ui, id: usize, code: u32) {
                 SW_SHOWNORMAL,
             );
         },
+        ID_LIVE => {
+            let mut s = u.settings.borrow_mut();
+            s.cloud_live = !s.cloud_live;
+            u.shared.cloud_live.store(s.cloud_live, Ordering::Release);
+            s.save();
+            drop(s);
+            sync_controls(u);
+        }
         ID_RESCAN => {
             let _ = u.rescan.send(());
         }
@@ -1032,6 +1161,7 @@ fn on_command(u: &Ui, id: usize, code: u32) {
         },
         ID_OPEN => open_selected(u, false),
         ID_OPEN_FOLDER => open_selected(u, true),
+        ID_PROPERTIES => show_properties(u),
         ID_COPY_PATH => copy_selected(u, false),
         ID_COPY_NAME => copy_selected(u, true),
         ID_EXIT => unsafe {
@@ -1043,6 +1173,10 @@ fn on_command(u: &Ui, id: usize, code: u32) {
 
 fn on_notify(u: &Ui, lparam: LPARAM) -> LRESULT {
     let hdr = unsafe { &*(lparam as *const NMHDR) };
+    if matches!(hdr.idFrom, 630 | 631) && hdr.code == DTN_DATETIMECHANGE {
+        unsafe { panel::command(u, hdr.idFrom, 0) }
+        return 0;
+    }
     if hdr.idFrom != ID_LIST {
         return 0;
     }
@@ -1138,7 +1272,47 @@ fn handle_key(msg: &MSG) -> bool {
     let in_edit = msg.hwnd == u.edit;
     let in_list = msg.hwnd == u.list;
     unsafe {
-        if msg.message == WM_SYSKEYDOWN && !in_edit {
+        let shift = GetKeyState(VK_SHIFT as i32) < 0;
+        let alt = GetKeyState(VK_MENU as i32) < 0;
+        if u.rename.borrow().as_ref().is_some_and(|(h, _, _)| *h == msg.hwnd) {
+            if matches!(key, VK_RETURN | VK_ESCAPE) {
+                actions::finish(&u, key == VK_RETURN);
+                return true;
+            }
+            return false;
+        }
+        if ctrl && alt {
+            return false;
+        }
+        if !shift && ((alt && key == VK_D) || (!alt && ((ctrl && key == VK_F) || (!ctrl && key == VK_F3)))) {
+            SetFocus(u.edit);
+            SendMessageW(u.edit, EM_SETSEL, 0, -1);
+            return true;
+        }
+        if !shift && ctrl && matches!(key, VK_T | VK_W) {
+            if msg.lParam & (1 << 30) == 0 {
+                on_command(&u, if key == VK_T { TOP } else { CLOSE }, 0)
+            }
+            return true;
+        }
+        if in_list && !ctrl && !alt && (key == VK_DELETE || (key == VK_F2 && !shift)) {
+            if msg.lParam & (1 << 30) == 0 {
+                if key == VK_DELETE {
+                    actions::delete(&u, shift)
+                } else {
+                    actions::begin(&u)
+                }
+            }
+            return true;
+        }
+        // Alt+Enter arrives as WM_SYSKEYDOWN; consume it so it does not beep.
+        if msg.message == WM_SYSKEYDOWN && key == VK_RETURN && (in_list || in_edit) {
+            if selected_index(&u).is_some() {
+                show_properties(&u);
+            }
+            return true;
+        }
+        if msg.message == WM_SYSKEYDOWN && (!in_edit || key != VK_DOWN) {
             return false;
         }
         match key {
@@ -1182,11 +1356,6 @@ fn handle_key(msg: &MSG) -> bool {
             }
             k if in_list && ctrl && k == b'C' as u16 => {
                 copy_selected(&u, false);
-                true
-            }
-            k if ctrl && k == b'F' as u16 => {
-                SetFocus(u.edit);
-                SendMessageW(u.edit, EM_SETSEL, 0, -1);
                 true
             }
             _ => false,
@@ -1242,6 +1411,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             apply_dpi(&u);
             0
         }
+        WM_CTLCOLORSTATIC if GetDlgCtrlID(lparam as HWND) == panel::NOTE as i32 => {
+            SetTextColor(wparam as HDC, GetSysColor(COLOR_GRAYTEXT));
+            SetBkColor(wparam as HDC, GetSysColor(COLOR_WINDOW));
+            GetSysColorBrush(COLOR_WINDOW) as isize
+        }
         WM_COMMAND => {
             on_command(&u, wparam & 0xffff, ((wparam >> 16) & 0xffff) as u32);
             0
@@ -1249,7 +1423,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_NOTIFY => on_notify(&u, lparam),
         WM_TIMER if wparam == TIMER_REFRESH => {
             KillTimer(hwnd, TIMER_REFRESH);
-            if !defer_for_selection(&u) && content::split_query(&edit_text(&u)).1.is_empty() {
+            if u.rename.borrow().is_none()
+                && !u.body.get()
+                && !defer_for_selection(&u)
+                && content::split_query(&edit_text(&u)).1.is_empty()
+            {
                 run_search(&u, false);
             }
             0

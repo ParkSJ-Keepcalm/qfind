@@ -9,6 +9,14 @@ pub struct Settings {
     /// Drives the user switched off (bit n = drive n). Stored as "off" so a
     /// newly attached drive is searched by default.
     pub drives_off: u32,
+    pub date: usize,
+    pub size: usize,
+    pub start: String,
+    pub end: String,
+    pub paths: bool,
+    pub exact: bool,
+    pub top: bool,
+    pub frequent: bool,
     pub kind: usize,
     pub font: usize,
     pub spacious: bool,
@@ -21,6 +29,7 @@ pub struct Settings {
     pub descending: bool,
     pub widths: [i32; 5],
     pub window: [i32; 4],
+    pub cloud_live: bool,
     /// Minutes between full cloud rescans.
     pub cloud_minutes: u32,
 }
@@ -30,7 +39,16 @@ impl Default for Settings {
         Settings {
             chosung: ChosungRule::Anywhere,
             drives_off: 0,
+            cloud_live: true,
             cloud_minutes: 30,
+            date: 0,
+            size: 0,
+            start: String::new(),
+            end: String::new(),
+            paths: false,
+            exact: false,
+            top: false,
+            frequent: true,
             kind: 0,
             font: 1,
             spacious: false,
@@ -75,7 +93,16 @@ impl Settings {
                     }
                 }
                 "drives_off" => s.drives_off = v.parse().unwrap_or(0),
+                "cloud_live" => s.cloud_live = v.parse().unwrap_or(true),
                 "cloud_minutes" => s.cloud_minutes = v.parse().unwrap_or(30).clamp(1, 24 * 60),
+                "date" => s.date = v.parse().unwrap_or(s.date),
+                "size" => s.size = v.parse().unwrap_or(s.size),
+                "start" => s.start = v.parse().unwrap_or(s.start),
+                "end" => s.end = v.parse().unwrap_or(s.end),
+                "paths" => s.paths = v.parse().unwrap_or(s.paths),
+                "exact" => s.exact = v.parse().unwrap_or(s.exact),
+                "top" => s.top = v.parse().unwrap_or(s.top),
+                "frequent" => s.frequent = v.parse().unwrap_or(s.frequent),
                 "kind" => s.kind = v.parse().unwrap_or(s.kind),
                 "font" => s.font = v.parse().unwrap_or(s.font),
                 "spacious" => s.spacious = v.parse().unwrap_or(s.spacious),
@@ -101,6 +128,8 @@ impl Settings {
                 _ => {}
             }
         }
+        s.date = s.date.min(7);
+        s.size = s.size.min(3);
         s.kind = s.kind.min(2);
         s.font = s.font.min(2);
         s.sort = s.sort.min(4);
@@ -120,6 +149,15 @@ impl Settings {
             self.drives_off, self.cloud_minutes
         );
         use std::fmt::Write;
+        let _ = writeln!(text, "cloud_live={}", self.cloud_live);
+        let _ = writeln!(text, "date={}", self.date);
+        let _ = writeln!(text, "size={}", self.size);
+        let _ = writeln!(text, "start={}", self.start);
+        let _ = writeln!(text, "end={}", self.end);
+        let _ = writeln!(text, "paths={}", self.paths);
+        let _ = writeln!(text, "exact={}", self.exact);
+        let _ = writeln!(text, "top={}", self.top);
+        let _ = writeln!(text, "frequent={}", self.frequent);
         let _ = writeln!(text, "kind={}", self.kind);
         let _ = writeln!(text, "font={}", self.font);
         let _ = writeln!(text, "spacious={}", self.spacious);
@@ -153,10 +191,20 @@ fn numbers<const N: usize>(v: &str) -> Option<[i32; N]> {
 fn settings_round_trip() {
     let mut s = Settings::parse("unknown=미래 설정\nchosung=C\ncloud_minutes=15\nfont=999\nwidths=1,2");
     assert_eq!(s.cloud_minutes, 15);
+    assert!(s.cloud_live);
+    s.cloud_live = false;
     assert_eq!(s.font, 2);
     assert_eq!(s.widths, Settings::default().widths);
     s.window = [-1200, 10, -200, 750];
     s.filters = 535;
+    s.date = 5;
+    s.start = "2026-12-01".into();
+    s.end = "2026-12-16".into();
+    s.size = 2;
+    s.paths = true;
+    s.exact = true;
+    s.frequent = false;
+    s.top = true;
     s.sort = 4;
     s.spacious = true;
     s.descending = true;

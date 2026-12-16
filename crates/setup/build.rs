@@ -10,6 +10,7 @@ fn main() {
         "qfind",
         "qfind-svc",
         "qfind-scan-worker",
+        "qfind-watch-worker",
         "qfind-content-worker",
     ] {
         let path = dir.join(format!("{name}.exe"));

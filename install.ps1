@@ -1,10 +1,10 @@
-# qfind installer. Run from the folder that contains the four .exe files
+# qfind installer. Run from the folder that contains the five .exe files
 # (the release zip), in PowerShell:  powershell -ExecutionPolicy Bypass -File install.ps1
 # It asks for administrator rights once (needed for the indexing service).
 param([switch]$Elevated)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
-$files = 'qfind.exe', 'qfind-svc.exe', 'qfind-scan-worker.exe', 'qfind-content-worker.exe'
+$files = 'qfind.exe', 'qfind-svc.exe', 'qfind-scan-worker.exe', 'qfind-watch-worker.exe', 'qfind-content-worker.exe'
 foreach ($f in $files) {
     if (-not (Test-Path (Join-Path $here $f))) { throw "missing $f next to install.ps1" }
 }

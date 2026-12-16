@@ -41,11 +41,12 @@ pub enum SortBy {
 /// All drives. A segment always sits in the slot of its own drive.
 pub struct Index {
     segs: Vec<Option<Segment>>,
+    generations: [u64;26],
 }
 
 impl Default for Index {
     fn default() -> Self {
-        Index { segs: (0..26).map(|_| None).collect() }
+        Index { generations:[0;26], segs: (0..26).map(|_| None).collect() }
     }
 }
 
@@ -62,8 +63,12 @@ impl Index {
     /// (drop that outside any lock: freeing 100 MB takes time).
     pub fn put(&mut self, seg: Segment) -> Option<Segment> {
         let slot = seg.drive as usize;
+        self.generations[slot]+=1;
         self.segs[slot].replace(seg)
     }
+
+    /// Slot numbers can refer to unrelated items after replacing a snapshot.
+    pub fn generations(&self)->[u64;26]{self.generations}
 
     pub fn take(&mut self, drive: u8) -> Option<Segment> {
         self.segs.get_mut(drive as usize)?.take()

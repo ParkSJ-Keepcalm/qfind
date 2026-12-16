@@ -57,39 +57,42 @@ pub fn kill_on_close_job() -> Option<isize> {
 /// Load cached lists right away, then rescan every drive in turn, forever.
 /// `wake` lets the UI ask for an immediate rescan.
 pub fn run(shared: Arc<Shared>, drives: Vec<u8>, minutes: u32, wake: mpsc::Receiver<()>) {
-    for &d in &drives {
-        load_cache(&shared, d, "이전 목록 사용");
-    }
     let job = kill_on_close_job();
-    let worker = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("qfind-scan-worker.exe")));
+    let watches: Vec<_> = drives.into_iter().map(|d| {
+        let watch = crate::watch::start(shared.clone(), d, job);
+        load_cache(&shared, d, "이전 목록 사용", &watch);
+        (d, watch)
+    }).collect();
+    let worker = std::env::current_exe().ok().map(|p| p.with_file_name("qfind-scan-worker.exe"));
+    let mut next = Instant::now();
+    let mut all = true;
     loop {
-        for &d in &drives {
+        for (d, watch) in &watches {
+            if !all && !watch.requested() { continue }
+            watch.begin_scan();
             match &worker {
-                Some(w) if w.exists() => scan_one(&shared, d, w, job),
-                _ => shared.set_status(d, "설치 파일 오류(재설치 필요)", None),
+                Some(w) if w.exists() => scan_one(&shared, *d, w, job, watch),
+                _ => shared.set_status(*d, "설치 파일 오류(재설치 필요)", None),
             }
+            watch.end_scan();
         }
-        // Sleep until the next round or an explicit request.
-        let _ = wake.recv_timeout(Duration::from_secs(minutes as u64 * 60));
-        while wake.try_recv().is_ok() {}
+        if all { next = Instant::now() + Duration::from_secs(minutes as u64 * 60) }
+        all = wake.recv_timeout(Duration::from_millis(250)).is_ok() || Instant::now() >= next;
+        while wake.try_recv().is_ok() { all = true }
     }
 }
 
-fn load_cache(shared: &Shared, drive: u8, label: &str) -> bool {
+fn load_cache(shared: &Shared, drive: u8, label: &str, watch: &crate::watch::Watch) -> bool {
     match store::load(&cache_path(drive)) {
         Ok(Some((vol, _))) if vol.seg.drive == drive => {
-            let n = vol.seg.live_count() as u64;
-            let old = shared.index.write().unwrap_or_else(|e| e.into_inner()).put(vol.seg);
-            drop(old);
-            shared.index_changed();
-            shared.set_status(drive, label, Some(n));
+            watch.install(shared, vol.seg, label);
             true
         }
         _ => false,
     }
 }
 
-fn scan_one(shared: &Shared, drive: u8, worker: &PathBuf, job: Option<isize>) {
+fn scan_one(shared: &Shared, drive: u8, worker: &PathBuf, job: Option<isize>, watch: &crate::watch::Watch) {
     let root = format!("{}:\\", (b'A' + drive) as char);
     let out = cache_path(drive);
     let _ = std::fs::create_dir_all(out.parent().unwrap());
@@ -156,7 +159,7 @@ fn scan_one(shared: &Shared, drive: u8, worker: &PathBuf, job: Option<isize>) {
         // The worker refused to replace a good list with a doubtful one.
         shared.set_status(drive, "목록 불완전(이전 목록 유지)", None);
     } else if ok && done {
-        load_cache(shared, drive, &format!("{} 기준", clock()));
+        load_cache(shared, drive, &format!("{} 기준", clock()), watch);
     } else {
         shared.set_status(drive, "갱신 실패(이전 목록 유지)", None);
     }

@@ -44,8 +44,7 @@ pub enum Kind {
 pub struct Query {
     pub raw: String,
     terms: Vec<Term>,
-    exts: Vec<Vec<u8>>,
-    not_exts: Vec<Vec<u8>>,
+    groups: Vec<Vec<(bool, Test)>>,
     pub kind: Kind,
 }
 
@@ -111,11 +110,7 @@ impl Pattern {
         let folded = fold(term);
         let chosung = folded.chars().any(is_chosung_jamo).then(|| {
             let shadow: String = folded.chars().map(chosung_of).collect();
-            let syllables = folded
-                .char_indices()
-                .filter(|&(_, c)| is_syllable(c))
-                .map(|(i, _)| i)
-                .collect();
+            let syllables = folded.char_indices().filter(|&(_, c)| is_syllable(c)).map(|(i, _)| i).collect();
             let short = folded.chars().all(is_chosung_jamo) && folded.chars().count() <= 2;
             Chosung { finder: Finder::new(shadow.as_bytes()).into_owned(), syllables, rule, short }
         });
@@ -134,8 +129,7 @@ impl Pattern {
 
     /// Does the pattern occur in `folded` (with its same-length `shadow`)?
     pub fn matches(&self, folded: &[u8], shadow: &[u8]) -> bool {
-        self.any_hit(folded, shadow, |_| true)
-            || self.composing.as_ref().is_some_and(|c| c.matches(folded, shadow))
+        self.any_hit(folded, shadow, |_| true) || self.composing.as_ref().is_some_and(|c| c.matches(folded, shadow))
     }
 
     pub fn matches_item(&self, seg: &Segment, idx: u32) -> bool {
@@ -153,8 +147,7 @@ impl Pattern {
             // A shadow hit already proves every consonant and every
             // non-Hangul character; only syllables typed in full must be
             // checked against the real name. Both are 3 bytes in UTF-8.
-            let syllables_ok =
-                ch.syllables.iter().all(|&k| folded[pos + k..pos + k + 3] == self.folded[k..k + 3]);
+            let syllables_ok = ch.syllables.iter().all(|&k| folded[pos + k..pos + k + 3] == self.folded[k..k + 3]);
             if syllables_ok && accept_chosung_hit(ch, shadow, pos) && f(pos) {
                 return true;
             }
@@ -201,101 +194,296 @@ impl Query {
     }
 
     pub fn parse_with(raw: &str, opts: SearchOptions) -> Query {
-        let mut terms = Vec::new();
-        let (mut exts, mut not_exts) = (Vec::new(), Vec::new());
-        let mut kind = Kind::Any;
+        Self::with_modes(raw, opts, false, false)
+    }
+
+    pub fn with_modes(raw: &str, opts: SearchOptions, path: bool, exact: bool) -> Self {
+        let mut q = Self { raw: raw.into(), terms: vec![], groups: vec![], kind: Kind::Any };
+        q.add(raw, opts, path, exact);
+        q
+    }
+
+    /// Parse separate inputs independently so a trailing pipe or open quote
+    /// in the edit cannot swallow a panel restriction.
+    pub fn add(&mut self, raw: &str, opts: SearchOptions, path: bool, exact: bool) {
         let tokens = tokenize(raw);
-        // The IME composes at the end of the box, so only the last token can
-        // be half-typed, and only if no space follows it yet.
-        let typing_last = !raw.ends_with(char::is_whitespace);
-        let n = tokens.len();
-        for (i, (token, quoted)) in tokens.into_iter().enumerate() {
-            let (negate, body) = match token.strip_prefix('!') {
+        let mut group = Vec::new();
+        for (i, (token, quoted)) in tokens.iter().enumerate() {
+            if token == "|" && !quoted {
+                continue;
+            }
+            let (neg, body) = match token.strip_prefix('!') {
                 Some(rest) if !quoted && !rest.is_empty() => (true, rest),
                 _ => (false, token.as_str()),
             };
-            if !quoted {
-                let lower = body.to_lowercase();
-                if let Some(list) = lower.strip_prefix("ext:") {
-                    let target = if negate { &mut not_exts } else { &mut exts };
-                    target.extend(
-                        list.split([';', ','])
-                            .map(|e| e.trim_start_matches('.'))
-                            .filter(|e| !e.is_empty())
-                            .map(|e| format!(".{e}").into_bytes()),
-                    );
-                    continue;
+            let last = i + 1 == tokens.len() && !raw.ends_with(char::is_whitespace);
+            let test = if !quoted { special(&fold(body)) } else { None };
+            let test = test.unwrap_or_else(|| {
+                let on_path = path || body.contains('\\');
+                let mut pat = Pattern::new(body, opts.chosung_rule, last && !neg && !on_path && !quoted && !exact);
+                if *quoted || exact {
+                    pat.chosung = None
                 }
-                let k = match (lower.as_str(), negate) {
-                    ("folder:", false) | ("file:", true) => Some(Kind::FoldersOnly),
-                    ("file:", false) | ("folder:", true) => Some(Kind::FilesOnly),
-                    _ => None,
-                };
-                if let Some(k) = k {
-                    kind = k;
-                    continue;
-                }
+                Test::Word(Box::new(Term { negate: neg, on_path, pat }))
+            });
+            group.push((neg, test));
+            if !tokens.get(i + 1).is_some_and(|(s, q)| s == "|" && !q) {
+                self.finish(&mut group);
             }
-            let on_path = body.contains('\\');
-            let composing = typing_last && i + 1 == n && !negate && !on_path && !quoted;
-            let pat = Pattern::new(body, opts.chosung_rule, composing);
-            if pat.is_empty() {
-                continue;
-            }
-            terms.push(Term { negate, on_path, pat });
         }
-        // Long name terms first: they fail fastest. Path terms last: they
-        // need the path built, which is the expensive part.
-        terms.sort_by_key(|t| (t.on_path, t.negate, std::cmp::Reverse(t.pat.len())));
-        Query { raw: raw.to_string(), terms, exts, not_exts, kind }
+        self.finish(&mut group);
+        self.terms.sort_by_key(|t| (t.on_path, t.negate, std::cmp::Reverse(t.pat.len())));
     }
 
-    /// True when the query has no condition at all (show everything).
+    fn finish(&mut self, group: &mut Vec<(bool, Test)>) {
+        if group.len() == 1 {
+            match group.pop().unwrap() {
+                (_, Test::Word(t)) => {
+                    self.terms.push(*t);
+                    return;
+                }
+                (neg, Test::Dir(dir)) if self.kind == Kind::Any => {
+                    self.kind = if dir != neg { Kind::FoldersOnly } else { Kind::FilesOnly };
+                    return;
+                }
+                other => group.push(other),
+            }
+        }
+        if !group.is_empty() {
+            self.groups.push(std::mem::take(group))
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.terms.is_empty() && self.exts.is_empty() && self.not_exts.is_empty() && self.kind == Kind::Any
+        self.terms.is_empty() && self.groups.is_empty() && self.kind == Kind::Any
     }
 
+    #[inline]
     pub fn matches(&self, seg: &Segment, idx: u32) -> bool {
-        let is_dir = seg.is_dir(idx);
-        match self.kind {
-            Kind::FilesOnly if is_dir => return false,
-            Kind::FoldersOnly if !is_dir => return false,
-            _ => {}
+        if self.kind != Kind::Any && (self.kind == Kind::FoldersOnly) != seg.is_dir(idx) {
+            return false;
         }
-        if !self.exts.is_empty() || !self.not_exts.is_empty() {
-            let name = seg.folded(idx);
-            if !self.exts.is_empty() && (is_dir || !self.exts.iter().any(|e| name.ends_with(e))) {
-                return false;
-            }
-            if !is_dir && self.not_exts.iter().any(|e| name.ends_with(e)) {
-                return false;
-            }
+        if !self.groups.is_empty() && !self.matches_groups(seg, idx) {
+            return false;
         }
-        let mut path: Option<Option<(String, Option<String>)>> = None;
-        for t in &self.terms {
-            let hit = if t.on_path {
-                let p = path.get_or_insert_with(|| {
-                    seg.folded_path(idx).map(|p| {
-                        let sh = chosung_shadow(&p);
-                        (p, sh)
-                    })
-                });
-                match p {
-                    // A broken parent chain matches no path term.
-                    None => false,
-                    Some((p, sh)) => {
-                        t.pat.matches(p.as_bytes(), sh.as_deref().unwrap_or(p).as_bytes())
-                    }
-                }
-            } else {
-                t.pat.matches_item(seg, idx)
-            };
-            if hit == t.negate {
-                return false;
-            }
-        }
-        true
+        let mut path = None;
+        self.terms.iter().all(|t| t.matches(seg, idx, &mut path) != t.negate)
     }
+
+    fn matches_groups(&self, s: &Segment, i: u32) -> bool {
+        let mut path = None;
+        self.groups.iter().all(|g| {
+            g.iter().any(|(neg, test)| {
+                let hit = match test {
+                    Test::Word(t) => t.matches(s, i, &mut path),
+                    Test::Dir(d) => s.is_dir(i) == *d,
+                    Test::Ext(es) => es.is_empty() || (!s.is_dir(i) && es.iter().any(|e| s.folded(i).ends_with(e))),
+                    Test::Glob(p) => glob(p, std::str::from_utf8(s.folded(i)).unwrap_or_default()),
+                    Test::Range(date, r) => {
+                        let v = if *date { s.mtime(i) as u64 } else { s.size(i) };
+                        if v == 0 {
+                            return false;
+                        }
+                        r.contains(&v)
+                    }
+                };
+                hit != *neg
+            })
+        })
+    }
+}
+
+type CachedPath = Option<Option<(String, Option<String>)>>;
+impl Term {
+    #[inline]
+    fn matches(&self, s: &Segment, i: u32, path: &mut CachedPath) -> bool {
+        if !self.on_path {
+            return self.pat.matches_item(s, i);
+        }
+        path.get_or_insert_with(|| {
+            s.folded_path(i).map(|p| {
+                let sh = chosung_shadow(&p);
+                (p, sh)
+            })
+        })
+        .as_ref()
+        .is_some_and(|(p, sh)| self.pat.matches(p.as_bytes(), sh.as_deref().unwrap_or(p).as_bytes()))
+    }
+}
+
+type Bounds = std::ops::RangeInclusive<u64>;
+enum Test {
+    Word(Box<Term>),
+    Dir(bool),
+    Ext(Vec<Vec<u8>>),
+    Glob(Vec<char>),
+    Range(bool, Bounds),
+}
+
+fn special(s: &str) -> Option<Test> {
+    match s {
+        "folder:" => return Some(Test::Dir(true)),
+        "file:" => return Some(Test::Dir(false)),
+        _ => {}
+    }
+    if let Some(list) = s.strip_prefix("ext:") {
+        return Some(Test::Ext(
+            list.split([';', ','])
+                .map(|e| e.trim_start_matches('.'))
+                .filter(|e| !e.is_empty())
+                .map(|e| format!(".{e}").into_bytes())
+                .collect(),
+        ));
+    }
+    if let Some(ext) = s.strip_prefix("*.").filter(|e| !e.is_empty() && !e.contains(['*', '?', '.'])) {
+        return Some(Test::Ext(vec![format!(".{ext}").into_bytes()]));
+    }
+    if s.contains(['*', '?']) {
+        return Some(Test::Glob(s.chars().collect()));
+    }
+    let (key, val) = s.split_once(':')?;
+    match key {
+        "dm" | "datemodified" | "date-modified" => dates(val).map(|r| Test::Range(true, r)),
+        "size" => sizes(val).map(|r| Test::Range(false, r)),
+        _ => None,
+    }
+}
+
+// Backtrack only to the most recent star. Advance by Unicode scalar,
+// so '?' consumes one Korean syllable, not one UTF-8 byte.
+fn glob(p: &[char], mut name: &str) -> bool {
+    let mut j = 0;
+    let mut star = None;
+    while let Some(c) = name.chars().next() {
+        match p.get(j) {
+            Some('*') => {
+                j += 1;
+                star = Some((j, name))
+            }
+            Some(&t) if t == '?' || t == c => {
+                j += 1;
+                name = &name[c.len_utf8()..]
+            }
+            _ => {
+                let Some((next, rest)) = star else { return false };
+                j = next;
+                name = &rest[rest.chars().next().unwrap().len_utf8()..];
+                star = Some((j, name))
+            }
+        }
+    }
+    p[j..].iter().all(|&c| c == '*')
+}
+
+fn sizes(s: &str) -> Option<Bounds> {
+    fn bytes(s: &str) -> Option<u64> {
+        let (n, u) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
+        n.parse::<u64>().ok()?.checked_mul(match u {
+            "" | "b" => 1,
+            "kb" => 1 << 10,
+            "mb" => 1 << 20,
+            "gb" => 1 << 30,
+            _ => return None,
+        })
+    }
+    if let Some((a, b)) = s.split_once("..") {
+        return Some(bytes(a)?..=bytes(b)?);
+    }
+    if let Some(x) = s.strip_prefix(">=") {
+        return Some(bytes(x)?..=u64::MAX);
+    }
+    if let Some(x) = s.strip_prefix('>') {
+        return Some(bytes(x)?.checked_add(1)?..=u64::MAX);
+    }
+    if let Some(x) = s.strip_prefix('<') {
+        return Some(0..=bytes(x)?.saturating_sub(1));
+    }
+    Some(bytes(s)?..=bytes(s)?)
+}
+
+fn dates(s: &str) -> Option<Bounds> {
+    use chrono::{Datelike, Days, Local, NaiveDate, TimeZone};
+    let today = Local::now().date_naive();
+    let (a, b) = match s {
+        "today" => (today, today),
+        "yesterday" => {
+            let d = today.pred_opt()?;
+            (d, d)
+        }
+        "last7days" => (today.checked_sub_days(Days::new(6))?, today),
+        "thisweek" => {
+            let d = today.checked_sub_days(Days::new(today.weekday().num_days_from_monday().into()))?;
+            (d, d.checked_add_days(Days::new(6))?)
+        }
+        "thismonth" => {
+            let d = today.with_day(1)?;
+            (d, d.checked_add_months(chrono::Months::new(1))?.pred_opt()?)
+        }
+        "thisyear" => (today.with_ordinal(1)?, NaiveDate::from_ymd_opt(today.year(), 12, 31)?),
+        _ => {
+            let (a, b) = s.split_once("..").unwrap_or((s, s));
+            (a.parse().ok()?, b.parse().ok()?)
+        }
+    };
+    let midnight =
+        |d: NaiveDate| Some(Local.from_local_datetime(&d.and_hms_opt(0, 0, 0)?).earliest()?.timestamp().max(0) as u64);
+    Some(midnight(a)?..=midnight(b.succ_opt()?)?.saturating_sub(1))
+}
+
+/// A name alternative can satisfy this OR group without opening a document.
+#[derive(Debug, PartialEq)]
+pub struct BodyGroup {
+    pub names: String,
+    pub words: Vec<String>,
+}
+
+/// Convert only ordinary word groups to body searches. Keep operators,
+/// exclusions, paths and wildcard expressions in the name query.
+pub fn body_words(raw: &str, all: bool) -> (String, Vec<BodyGroup>) {
+    let mut rest = vec![];
+    let mut words = vec![];
+    let mut group = vec![];
+    let mut join = false;
+    for (word, quoted) in tokenize(raw) {
+        if !quoted && word == "|" {
+            join = true;
+            continue;
+        }
+        if !join && !group.is_empty() {
+            words.push(std::mem::take(&mut group))
+        }
+        group.push((word, quoted));
+        join = false;
+    }
+    if !group.is_empty() {
+        words.push(group)
+    }
+    let mut needles = vec![];
+    for g in words {
+        let mut body = vec![];
+        let mut names = vec![];
+        for (s, quoted) in g {
+            let folded = fold(&s);
+            let prefix =
+                if quoted { None } else { folded.strip_prefix("content:").or_else(|| folded.strip_prefix("내용:")) };
+            if let Some(n) = prefix {
+                if !n.is_empty() {
+                    body.push(n.to_string())
+                }
+            } else if all && (quoted || (!s.starts_with('!') && !s.contains('\\') && special(&folded).is_none())) {
+                body.push(folded);
+            } else {
+                names.push(if quoted { format!("\"{s}\"") } else { s });
+            }
+        }
+        let names = names.join("|");
+        if !body.is_empty() {
+            needles.push(BodyGroup { names, words: body })
+        } else if !names.is_empty() {
+            rest.push(names)
+        }
+    }
+    (rest.join(" "), needles)
 }
 
 /// Split on whitespace outside quotes. The flag says the token had quotes,
@@ -310,9 +498,12 @@ fn tokenize(raw: &str) -> Vec<(String, bool)> {
                 in_quotes = !in_quotes;
                 had_quotes = true;
             }
-            c if c.is_whitespace() && !in_quotes => {
+            c if (c.is_whitespace() || c == '|') && !in_quotes => {
                 if !cur.is_empty() {
                     out.push((std::mem::take(&mut cur), had_quotes));
+                }
+                if c == '|' {
+                    out.push(("|".into(), false))
                 }
                 had_quotes = false;
             }
@@ -415,4 +606,57 @@ mod tests {
         assert_eq!(hits("학교문서\\ 계획 "), vec![1]);
         assert_eq!(hits("ㅎㄱㅁㅅ\\ ㄱㅎ "), vec![1]);
     }
+}
+
+#[test]
+fn alternatives_and_globs() {
+    use crate::segment::NONE;
+    let mut s = Segment::new(2);
+    let i = s.push("보고서.hwp", NONE, 0, 1024, chrono::Local::now().timestamp() as u32).unwrap();
+    let hit = |q: &str| Query::parse(q).matches(&s, i);
+    for q in [
+        "*.HWP | *.hwpx",
+        "보고서|계획서",
+        "보고 ㄱㅎ|ㅂㄱ",
+        "보?*.h?p",
+        "!abc file:",
+        "dm:today",
+        "datemodified:thisweek",
+        "date-modified:thismonth",
+        "dm:thisyear",
+        "size:1kb..1gb",
+        "size:>1023b",
+    ] {
+        assert!(hit(q), "{q}")
+    }
+    for q in [
+        "다른 보고서|ㅂㄱ",
+        "\"ㅂㄱ\"",
+        "보?.hwp",
+        "!*.hwp",
+        "folder: file:",
+        "dm:yesterday",
+        "size:<1kb",
+        "size:>1kb",
+        "size:>100mb",
+    ] {
+        assert!(!hit(q), "{q}")
+    }
+    let z = s.push("zero", NONE, 0, 0, 0).unwrap();
+    for q in ["size:<1kb", "dm:1970-01-01..2026-12-16"] {
+        assert!(!Query::parse(q).matches(&s, z))
+    }
+    let d = dates("2026-12-01").unwrap();
+    let r = dates("2026-12-01..2026-12-16").unwrap();
+    assert_eq!(r.start(), d.start());
+    assert_eq!(r.end(), dates("2026-12-16").unwrap().end());
+}
+
+#[test]
+fn body_filters() {
+    let (rest, g) = body_words("보고서|계획 \"학교 행사\" !임시 *.pdf dm:today", true);
+    assert_eq!(rest, "!임시 *.pdf dm:today");
+    assert_eq!(g[0].words, ["보고서", "계획"]);
+    assert_eq!(g[1].words, ["학교 행사"]);
+    assert_eq!(body_words("content:ABC | 내용:평가", false).1[0].words, ["abc", "평가"]);
 }

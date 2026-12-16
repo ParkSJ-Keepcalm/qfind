@@ -24,6 +24,7 @@ pub struct DriveState {
 }
 
 pub struct Shared {
+    pub cloud_live: std::sync::atomic::AtomicBool,
     pub index: RwLock<Index>,
     /// Bumped after every change to `index`, so the UI can tell whether its
     /// results are older than the index.
@@ -35,6 +36,7 @@ pub struct Shared {
 impl Shared {
     pub fn new(drives: Vec<DriveState>) -> Shared {
         Shared {
+            cloud_live: Default::default(),
             index: RwLock::new(Index::default()),
             version: AtomicU64::new(0),
             drives: Mutex::new(drives),

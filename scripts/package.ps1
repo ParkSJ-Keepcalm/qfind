@@ -16,7 +16,7 @@ try {
     New-Item -ItemType Directory -Force dist | Out-Null
     Copy-Item (Join-Path $release 'qfind-setup.exe') "dist/qfind-setup-$version.exe" -Force
     $files = @('install.ps1', 'uninstall.ps1', 'README.md', 'LICENSE')
-    foreach ($name in 'qfind', 'qfind-svc', 'qfind-scan-worker', 'qfind-content-worker') {
+    foreach ($name in 'qfind', 'qfind-svc', 'qfind-scan-worker', 'qfind-watch-worker', 'qfind-content-worker') {
         $files += Join-Path $release "$name.exe"
     }
     Compress-Archive -LiteralPath $files -DestinationPath "dist/qfind-$version.zip" -Force

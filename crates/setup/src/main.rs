@@ -28,10 +28,11 @@ macro_rules! payload {
         )
     };
 }
-static FILES: [(&str, &[u8]); 4] = [
+static FILES: [(&str, &[u8]); 5] = [
     payload!("qfind.exe"),
     payload!("qfind-svc.exe"),
     payload!("qfind-scan-worker.exe"),
+    payload!("qfind-watch-worker.exe"),
     payload!("qfind-content-worker.exe"),
 ];
 

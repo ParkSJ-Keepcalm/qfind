@@ -5,6 +5,7 @@
 //! FILE_LIMIT; the whole search at most SEARCH_LIMIT. Extracted text is
 //! kept in a small cache so typing more letters does not reopen files.
 
+use qfind_core::query::BodyGroup;
 use qfind_core::search::Hit;
 use qfind_core::text::fold;
 use std::collections::HashMap;
@@ -29,6 +30,7 @@ pub const EXTS: [&str; 7] = ["hwp", "hwpx", "pdf", "txt", "md", "csv", "log"];
 /// A file to look into.
 pub struct Candidate {
     pub hit: Hit,
+    pub satisfied: Vec<usize>,
     pub path: String,
     pub size: u64,
     pub mtime: u32,
@@ -141,7 +143,7 @@ impl ContentSearch {
     }
 
     /// Keep the candidates whose text contains every needle (already folded).
-    pub fn filter(&mut self, cands: Vec<Candidate>, needles: &[String], cancel: &AtomicBool) -> Option<Outcome> {
+    pub fn filter(&mut self, cands: Vec<Candidate>, needles: &[BodyGroup], cancel: &AtomicBool) -> Option<Outcome> {
         let deadline = Instant::now() + SEARCH_LIMIT;
         let mut out = Outcome { hits: Vec::new(), checked: 0, skipped_cloud: 0, timed_out: false };
         for c in cands {
@@ -171,7 +173,11 @@ impl ContentSearch {
                 },
             };
             out.checked += 1;
-            if needles.iter().all(|n| text.contains(n.as_str())) {
+            if needles
+                .iter()
+                .enumerate()
+                .all(|(i, g)| c.satisfied.contains(&i) || g.words.iter().any(|n| text.contains(n.as_str())))
+            {
                 out.hits.push(c.hit);
             }
         }
@@ -195,20 +201,15 @@ impl ContentSearch {
 }
 
 /// Split `content:` terms off the query text. Returns (rest, folded needles).
-pub fn split_query(text: &str) -> (String, Vec<String>) {
-    let mut rest = Vec::new();
-    let mut needles = Vec::new();
-    for word in text.split_whitespace() {
-        let lower = word.to_lowercase();
-        if let Some(n) = lower.strip_prefix("content:").or_else(|| lower.strip_prefix("내용:")) {
-            if !n.is_empty() {
-                needles.push(fold(n.trim_matches('"')));
-            }
-        } else {
-            rest.push(word);
-        }
+pub fn split_query(text: &str) -> (String, Vec<BodyGroup>) {
+    if !text.contains(':') {
+        return (text.to_owned(), vec![]);
     }
-    (rest.join(" "), needles)
+    // Leave incomplete IME input and trailing spaces intact on name-only searches.
+    if !text.contains("내용:") && !text.to_ascii_lowercase().contains("content:") {
+        return (text.to_owned(), vec![]);
+    }
+    qfind_core::query::body_words(text, false)
 }
 
 #[cfg(test)]
@@ -219,6 +220,7 @@ mod tests {
     fn splits_content_terms() {
         let (rest, n) = split_query("ext:hwp 2학년 content:체험학습 내용:안전");
         assert_eq!(rest, "ext:hwp 2학년");
-        assert_eq!(n, vec!["체험학습".to_string(), "안전".to_string()]);
+        assert_eq!(n[0].words, ["체험학습"]);
+        assert_eq!(n[1].words, ["안전"]);
     }
 }

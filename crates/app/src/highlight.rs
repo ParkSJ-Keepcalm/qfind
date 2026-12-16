@@ -19,10 +19,10 @@ impl Terms {
                 if word.is_empty() {
                     literal = true;
                 }
-            } else if c == '\0' || (!quoted && c.is_whitespace()) {
+            } else if c == '\0' || (!quoted && (c.is_whitespace() || c=='|')) {
                 let lower = word.to_lowercase();
                 let filter =
-                    ["!", "ext:", "folder:", "file:", "content:", "내용:"].iter().any(|p| lower.starts_with(p));
+                    ["!", "ext:", "folder:", "file:", "content:", "내용:", "size:", "dm:", "date-modified:", "datemodified:"].iter().any(|p| lower.starts_with(p));
                 if !lower.is_empty() && (literal || !filter) {
                     let group = if lower.contains('\\') { &mut terms.paths } else { &mut terms.plain };
                     group.push(lower.chars().collect());
