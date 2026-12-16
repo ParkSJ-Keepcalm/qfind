@@ -76,7 +76,7 @@ impl Opens {
             poll();
             let path = index
                 .seg(h.drive())
-                .filter(|s| self.names.contains(s.display_name(h.idx())))
+                .filter(|s| s.with_display_name(h.idx(), |name| self.names.contains(name)))
                 .and_then(|s| s.display_path(h.idx()));
             std::cmp::Reverse(path.and_then(|p| self.entries.get(&p).copied()).unwrap_or_default())
         });

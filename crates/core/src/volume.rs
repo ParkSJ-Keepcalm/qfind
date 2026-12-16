@@ -2,7 +2,8 @@
 //! events that keep it current. The service and the app run the same
 //! `apply` on the same events, so both copies stay identical.
 
-use crate::segment::{PushError, Segment, NONE};
+use crate::segment::{room, PushError, Segment, NONE};
+use std::collections::HashMap;
 
 /// MFT record 5 is the root folder of every NTFS volume.
 pub const ROOT_RECORD: u64 = 5;
@@ -19,62 +20,89 @@ pub fn record_of(frn: u64) -> u64 {
 /// event for the old file cannot touch the new one (Codex #5).
 #[derive(Default, Clone)]
 pub struct FrnTable {
-    item: Vec<u32>,
-    seq: Vec<u16>,
+    rows: Vec<u32>,
+    wide: HashMap<usize, (u32, u16)>,
 }
 
 impl FrnTable {
+    const ITEM: u32 = 0xff_ffff;
+    const WIDE: u32 = Self::ITEM;
+
     pub fn get(&self, frn: u64) -> Option<u32> {
-        let r = record_of(frn) as usize;
-        let idx = *self.item.get(r)?;
-        (idx != NONE && self.seq[r] == (frn >> 48) as u16).then_some(idx)
+        let (idx, seq) = self.entry(record_of(frn) as usize);
+        (idx != NONE && seq == (frn >> 48) as u16).then_some(idx)
     }
 
     pub fn set(&mut self, frn: u64, idx: u32) {
         let r = record_of(frn) as usize;
-        if r >= self.item.len() {
-            // MFT records are dense; cap growth so a corrupt FRN cannot ask
-            // for gigabytes.
-            if r > 1 << 31 {
-                return;
-            }
-            // Grow by 1/16, not doubling (see Segment::push).
-            let extra = r + 1 - self.item.len();
-            crate::segment::room(&mut self.item, extra);
-            crate::segment::room(&mut self.seq, extra);
-            self.item.resize(r + 1, NONE);
-            self.seq.resize(r + 1, 0);
+        if r >= self.rows.len() {
+            // Guard against a corrupt MFT record number.
+            if r > 1 << 31 { return; }
+            let extra = r + 1 - self.rows.len();
+            room(&mut self.rows, extra);
+            self.rows.resize(r + 1, NONE);
         }
-        self.item[r] = idx;
-        self.seq[r] = (frn >> 48) as u16;
+        self.set_row(r, idx, (frn >> 48) as u16);
     }
 
     pub fn remove(&mut self, frn: u64) {
         let r = record_of(frn) as usize;
-        if r < self.item.len() && self.seq[r] == (frn >> 48) as u16 {
-            self.item[r] = NONE;
+        if self.get(frn).is_some() {
+            self.set_row(r, NONE, 0);
         }
     }
 
-    /// Every (full FRN, item) pair.
+    fn set_row(&mut self, r: usize, idx: u32, seq: u16) {
+        if self.rows[r] == Self::WIDE {
+            self.wide.remove(&r);
+        }
+        self.rows[r] = if idx == NONE {
+            NONE
+        } else if idx < Self::ITEM && seq <= u8::MAX as u16 {
+            (u32::from(seq) << 24) | idx
+        } else {
+            self.wide.insert(r, (idx, seq));
+            Self::WIDE
+        };
+    }
+
+    /// Every (full FRN, item) pair, in record order.
     pub fn entries(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
-        self.item
-            .iter()
-            .enumerate()
-            .filter(|(_, &i)| i != NONE)
-            .map(|(r, &i)| (((self.seq[r] as u64) << 48) | r as u64, i))
+        (0..self.len()).filter_map(|r| {
+            let (i, seq) = self.entry(r);
+            (i != NONE).then_some(((u64::from(seq) << 48) | r as u64, i))
+        })
     }
 
     pub fn heap_bytes(&self) -> usize {
-        self.item.capacity() * 4 + self.seq.capacity() * 2
+        self.rows.capacity() * 4 + self.wide.capacity() * std::mem::size_of::<(usize, (u32, u16))>()
     }
 
-    pub(crate) fn raw(&self) -> (&[u32], &[u16]) {
-        (&self.item, &self.seq)
+    pub(crate) fn len(&self) -> usize { self.rows.len() }
+
+    pub(crate) fn entry(&self, r: usize) -> (u32, u16) {
+        match self.rows.get(r).copied().unwrap_or(NONE) {
+            NONE => (NONE, 0),
+            Self::WIDE => self.wide[&r],
+            row => (row & Self::ITEM, (row >> 24) as u16),
+        }
     }
 
-    pub(crate) fn from_raw(item: Vec<u32>, seq: Vec<u16>) -> Option<FrnTable> {
-        (item.len() == seq.len()).then_some(FrnTable { item, seq })
+    pub(crate) fn from_v1(mut rows: Vec<u32>, mut seq: impl FnMut() -> Option<u16>, n: usize) -> Option<Self> {
+        let mut table = Self::default();
+        for (r, row) in rows.iter_mut().enumerate() {
+            let seq = seq()?;
+            if *row == NONE { continue; }
+            if *row as usize >= n { return None; }
+            if *row < Self::ITEM && seq <= u8::MAX as u16 {
+                *row |= u32::from(seq) << 24;
+            } else {
+                table.wide.insert(r, (*row, seq));
+                *row = Self::WIDE;
+            }
+        }
+        table.rows = rows;
+        Some(table)
     }
 }
 
@@ -193,5 +221,29 @@ mod tests {
         v.apply(&up(frn(200, 4), ROOT_FRN, "new.txt", 0)).unwrap();
         assert_eq!(v.apply(&Change::Delete { frn: frn(200, 3) }), Err(ApplyError::Unknown));
         assert_eq!(v.seg.live_count(), 3);
+    }
+
+    #[test]
+    fn wide_sizes_and_frns_survive_live_updates() {
+        let mut v = Volume::new(Segment::new(2), FrnTable::default());
+        let f = frn(100, u64::from(u16::MAX));
+        let up = |name: &str, size| Change::Upsert {
+            frn: f, parent: ROOT_FRN, name: name.into(), flags: 0, size, mtime: 0,
+        };
+        v.apply(&up("a", u64::MAX)).unwrap();
+        let i = v.frns.get(f).unwrap();
+        assert_eq!(v.seg.size(i), u64::MAX);
+        for bytes in [0, u64::from(u32::MAX), 1 << 32, 12, 1 << 40] {
+            v.apply(&Change::Meta { frn: f, flags: 0, size: bytes, mtime: 1 }).unwrap();
+            assert_eq!(v.seg.size(i), bytes);
+        }
+        v.apply(&up("학교.PDF", 1 << 32)).unwrap();
+        assert_eq!(v.frns.get(f), Some(i));
+        assert_eq!(v.seg.display_name(i), "학교.PDF");
+        v.apply(&Change::Delete { frn: f }).unwrap();
+        assert!(!v.seg.is_live(i));
+        assert!(v.frns.get(f).is_none());
+        v.apply(&up("again", u64::MAX)).unwrap();
+        assert_ne!(v.frns.get(f), Some(i));
     }
 }

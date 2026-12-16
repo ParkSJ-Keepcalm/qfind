@@ -19,7 +19,7 @@ pub fn selection(u: &Ui, limit: usize) -> Vec<(Hit, u64, String)> {
         let i = unsafe { SendMessageW(u.list, LVM_GETNEXTITEM, row, LVNI_SELECTED as isize) };
         if i < 0 { break; }
         row = i as usize;
-        let Some(h) = u.hits.borrow().get(row).copied() else { return vec![] };
+        let Some(h) = u.hits.borrow().get(row) else { return vec![] };
         selected.push((h, generations[h.drive() as usize]));
     }
     let mut paths = Vec::with_capacity(selected.len());

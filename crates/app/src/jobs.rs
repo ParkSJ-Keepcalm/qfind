@@ -15,6 +15,7 @@ pub enum Reply {
     OperationDone,
     Drag(Vec<drag::Pidl>, Vec<u16>),
     Type(Option<String>, usize, i32, String),
+    Preview(u64, Result<preview_file::Body, &'static str>),
 }
 
 #[derive(Clone)]

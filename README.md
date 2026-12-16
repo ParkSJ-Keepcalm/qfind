@@ -1,5 +1,7 @@
 # qfind
 
+**[⬇ 최신 버전 내려받기 (qfind-setup.exe)](https://github.com/ParkSJ-Keepcalm/qfind/releases/latest/download/qfind-setup.exe)**
+
 가볍고 빠른 Windows 파일 이름 검색기입니다. 로컬 NTFS 드라이브와 **클라우드 드라이브**
 (Google Drive for desktop, NAVER WORKS 드라이브 등)를 함께 검색합니다.
 
@@ -13,7 +15,8 @@
 
 ## 설치
 
-1. [Releases](../../releases)에서 `qfind-setup-x.y.z.exe`를 받아 실행합니다.
+1. 맨 위의 **최신 버전 내려받기**를 눌러 `qfind-setup.exe`를 받아 실행합니다.
+   이전 버전은 [Releases](../../releases)에 버전 번호가 붙은 `qfind-setup-x.y.z.exe`로 있습니다.
 2. 코드 서명이 없어 Windows SmartScreen 경고가 뜰 수 있습니다. 다운로드 출처를 확인한 후
    **추가 정보 → 실행**을 누르고 로컬 색인 서비스 설치를 위한 관리자 권한을 허용합니다.
 3. **부팅 시 자동 실행** 여부를 선택하고 **설치**를 누릅니다. 설치 후 Ctrl+Alt+F로 검색 창을 엽니다.
@@ -68,6 +71,7 @@
 |---|---|---|
 | 창 열기·숨기기 | 트레이 아이콘 클릭으로 열기, 창 닫기로 숨기기 | Ctrl+Alt+F 전환, Esc 또는 Ctrl+W 숨기기 |
 | 항상 위에 두기 | 보기 → 항상 위 (다음 실행에도 유지) | Ctrl+T |
+| 미리보기 창 켜기·끄기 | 보기 → 미리보기 창 또는 검색칸 옆 미리보기 버튼 | Alt+P |
 | 검색칸 전체 선택 | 검색칸에서 글자 전체 드래그 | F3, Ctrl+F, Alt+D |
 | 검색 기록 | 검색 → 최근 검색에서 선택 | 검색칸에서 F4 또는 Alt+↓, Ctrl+↑/↓로 이동 |
 | 결과 선택·열기 | 목록에서 클릭·더블클릭 | 검색칸 Enter 또는 ↓로 목록 이동, 목록 Enter로 열기 |

@@ -1,6 +1,7 @@
 //! Search thread: always works on the newest request only.
 
 use crate::content::{self, Candidate, ContentSearch};
+use crate::hits::Hits;
 use crate::model::{Shared, WM_RESULTS};
 use qfind_core::search::Index;
 
@@ -72,7 +73,7 @@ pub struct Request {
 
 pub struct Results {
     pub id: u64,
-    pub hits: Vec<Hit>,
+    pub hits: Hits,
     /// Index version the hits were computed against.
     pub version: u64,
     pub generations: [u64; 26],
@@ -191,7 +192,7 @@ impl Searcher {
                     let n = cands.len();
                     self.publish(shared, Results {
                         id: req.id,
-                        hits: Vec::new(),
+                        hits: Hits::default(),
                         version,
                         generations,
                         millis: 0.0,
@@ -228,6 +229,8 @@ impl Searcher {
                     continue;
                 }
             }
+            let hits = Hits::new(hits);
+            if self.cancel.load(Ordering::Relaxed) { continue; }
             let millis = t.elapsed().as_secs_f64() * 1000.0;
             self.publish(shared, Results { id: req.id, hits, version, generations, millis, note });
         }

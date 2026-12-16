@@ -103,7 +103,7 @@ impl Children {
             .filter(move |&i| s.is_live(i) && s.parent(i) == parent)
     }
 
-    fn lookup<'a>(&self, s: &Segment, path: &'a str) -> Result<(u32, &'a str, Option<u32>), ()> {
+    fn lookup<'a>(&self, s: &Segment, path: &'a str) -> Result<Option<(u32, &'a str, Option<u32>)>, ()> {
         let mut parent = NONE;
         let mut parts = path.split('\\').peekable();
         while let Some(name) = parts.next() {
@@ -111,14 +111,15 @@ impl Children {
             let mut matches = self.children(s, parent).filter(|&i| s.folded(i) == key.as_bytes());
             let idx = matches.next();
             if matches.any(|i| Some(i) != idx) { return Err(()) }
-            if parts.peek().is_none() { return Ok((parent, name, idx)) }
-            parent = idx.filter(|&i| s.is_dir(i)).ok_or(())?;
+            if parts.peek().is_none() { return Ok(Some((parent, name, idx))) }
+            let Some(dir) = idx.filter(|&i| s.is_dir(i)) else { return Ok(None) };
+            parent = dir;
         }
         Err(())
     }
 
     fn delete_order(&self, s: &Segment, path: &str) -> Result<Vec<u32>, ()> {
-        let Some(root) = self.lookup(s, path)?.2 else { return Ok(Vec::new()) };
+        let Some(root) = self.lookup(s, path)?.ok_or(())?.2 else { return Ok(Vec::new()) };
         let mut items = vec![root];
         let mut i = 0;
         while let Some(&item) = items.get(i) {
@@ -131,7 +132,7 @@ impl Children {
     fn apply(&mut self, s: &mut Segment, event: &Event) -> Result<(), ()> {
         match event {
             Event::Add(p, dir, size, time) => {
-                let (parent, name, found) = self.lookup(s, p)?;
+                let (parent, name, found) = self.lookup(s, p)?.ok_or(())?;
                 if let Some(i) = found {
                     if *dir != s.is_dir(i) { return Err(()) }
                     s.rename(i, name).map_err(|_| ())?;
@@ -144,7 +145,8 @@ impl Children {
                 }
             }
             Event::Modify(p, size, time) => {
-                let i = self.lookup(s, p)?.2.ok_or(())?;
+                // A delayed metadata update can arrive after the file or its parent was removed.
+                let Some((_, _, Some(i))) = self.lookup(s, p)? else { return Ok(()) };
                 s.set_size(i, *size);
                 s.set_meta(i, s.flags(i), *time);
             }
@@ -152,8 +154,8 @@ impl Children {
                 for i in self.delete_order(s, p)?.into_iter().rev() { s.delete(i); }
             }
             Event::Rename(a, b) => {
-                let (parent, name, dest) = self.lookup(s, b)?;
-                let Some(i) = self.lookup(s, a)?.2 else {
+                let (parent, name, dest) = self.lookup(s, b)?.ok_or(())?;
+                let Some(i) = self.lookup(s, a)?.ok_or(())?.2 else {
                     // The scan may already include this rename.
                     return dest.map(|_| ()).ok_or(())
                 };
@@ -410,6 +412,30 @@ mod tests {
         assert!(shared.index.read().unwrap().seg(2).unwrap().is_empty());
         send("A\tf\t0\t0\tmissing\\file");
         assert!(w.requested());
+    }
+
+    #[test]
+    fn delayed_modifications_after_delete_are_harmless() {
+        let shared = Shared::new(vec![]);
+        let w = Watch::default();
+        let snapshot = || {
+            let mut s = Segment::new(2);
+            s.push("folder", NONE, flag::DIR, 0, 0).unwrap();
+            s.push("a", 0, 0, 0, 0).unwrap();
+            s.push("b", 0, 0, 0, 0).unwrap();
+            s
+        };
+        w.install(&shared, snapshot(), "");
+        w.begin_scan();
+        let send = |lines: &[&str]| w.flush(&shared, 2, lines.iter().map(|line| parse(line).unwrap()).collect());
+        send(&["M\t4\t0\tfolder\\a", "D\tfolder\\a", "M\t5\t0\tfolder\\a"]);
+        send(&["D\tfolder"]);
+        send(&["M\t8\t0\tfolder\\b"]);
+        assert!(!w.requested());
+        assert!(shared.index.read().unwrap().seg(2).unwrap().is_empty());
+        w.install(&shared, snapshot(), "");
+        assert!(!w.requested());
+        assert!(shared.index.read().unwrap().seg(2).unwrap().is_empty());
     }
 
     #[test]

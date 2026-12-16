@@ -2,7 +2,7 @@
 //!
 //! Threads: UI (this file), search (searcher.rs), service follower
 //! (sync.rs), cloud scanner supervisor (cloud.rs). Drawing uses only the
-//! index and synthetic file types. Explicit shell actions may access files.
+//! index and synthetic file types. Preview and explicit shell actions use workers.
 
 #![windows_subsystem = "windows"]
 
@@ -12,9 +12,13 @@ mod content;
 mod drag;
 mod highlight;
 mod history;
+mod hits;
 mod jobs;
 mod opens;
 mod panel;
+mod preview;
+mod preview_file;
+mod preview_image;
 mod startup;
 mod view;
 mod watch;
@@ -106,11 +110,13 @@ struct Ui {
     shared: Arc<Shared>,
     searcher: Arc<Searcher>,
     settings: RefCell<Settings>,
-    hits: RefCell<Vec<Hit>>,
+    hits: RefCell<hits::Hits>,
     /// Id of the newest request; results with another id are dropped.
     req_id: Cell<u64>,
     filters: Vec<HWND>,
     panel: Vec<panel::Control>,
+    preview: preview::Pane,
+    preview_toggle: HWND,
     body: Cell<bool>,
     rename: RefCell<Option<(HWND, Hit, u64, String)>>,
     file_operation: Cell<bool>,
@@ -242,7 +248,8 @@ fn run_window(
     let (rescan_tx, rescan_rx) = mpsc::channel();
 
     let ole = unsafe { windows_sys::Win32::System::Ole::OleInitialize(null()) >= 0 };
-    let hwnd = create_window(ole, &states, shared.clone(), searcher, settings.clone(), rescan_tx,
+    let local_mask = local.iter().fold(0, |mask, &drive| mask | 1 << drive);
+    let hwnd = create_window(ole, &states, shared.clone(), searcher, settings.clone(), local_mask, rescan_tx,
         history, replies, completed, disk.clone(), desktop);
     if hwnd.is_null() {
         if ole {
@@ -274,6 +281,7 @@ fn run_window(
         if let Some(u) = ui() {
             SetFocus(u.edit);
             history::arm(&u);
+            preview::changed(&u, false);
         }
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -308,6 +316,7 @@ fn create_window(
     shared: Arc<Shared>,
     searcher: Arc<Searcher>,
     settings: Settings,
+    local_mask: u32,
     rescan: mpsc::Sender<Option<u8>>,
     history: history::History,
     replies: jobs::Replies,
@@ -340,7 +349,7 @@ fn create_window(
             0,
             class.as_ptr(),
             w("qfind").as_ptr(),
-            WS_OVERLAPPEDWINDOW,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             1100,
@@ -370,6 +379,7 @@ fn create_window(
             )
         };
         let edit = child("EDIT", "", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32, ID_EDIT);
+        let preview_toggle = child("BUTTON", "미리보기", (BS_CHECKBOX | BS_PUSHLIKE) as u32, preview::TOGGLE);
         let cue = w("파일·폴더 이름 또는 초성 검색 (예: 가정통신문, ㄱㅈㅌㅅ)");
         SendMessageW(edit, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
         let list = child(
@@ -437,10 +447,12 @@ fn create_window(
             displayed: RefCell::default(),
             terms: RefCell::default(),
             settings: RefCell::new(settings),
-            hits: RefCell::new(Vec::new()),
+            hits: RefCell::default(),
             req_id: Cell::new(0),
             filters,
             panel,
+            preview: preview::Pane::new(local_mask),
+            preview_toggle,
             body: Cell::new(false),
             rename: RefCell::default(),
             all,
@@ -523,7 +535,7 @@ fn apply_dpi(u: &Ui) {
         let row = if u.settings.borrow().spacious { make(font_px(u) + 4) } else { null_mut() };
         u.row_font.set(row);
         u.font.set(font);
-        for h in [u.edit, u.list, u.status, u.all]
+        for h in [u.edit, u.list, u.status, u.all, u.preview_toggle]
             .into_iter()
             .chain(u.panel.iter().map(|c| c.hwnd))
             .chain(u.chips.iter().map(|c| c.1))
@@ -553,8 +565,10 @@ fn layout(u: &Ui) {
         let mut src: RECT = std::mem::zeroed();
         GetWindowRect(u.status, &mut src);
         let sh = src.bottom - src.top;
-        let width = rc.right - 2 * m;
-        MoveWindow(u.edit, m, m, width, eh, 1);
+        let width = (rc.right - 2 * m).max(0);
+        let bw = width.min(scale(u, 90));
+        MoveWindow(u.edit, m, m, (width - bw - m).max(0), eh, 1);
+        MoveWindow(u.preview_toggle, rc.right - m - bw, m, bw, eh, 1);
         let mut x = m;
         let y = m + eh + scale(u, 6);
         for (_, b) in &u.chips {
@@ -563,10 +577,32 @@ fn layout(u: &Ui) {
         }
         MoveWindow(u.all, x, y, scale(u, 48), ch, 1);
         let ly = y + ch + scale(u, 6);
-        let panel = u.settings.borrow().panel;
+        let (panel, preview) = { let s = u.settings.borrow(); (s.panel, s.preview) };
         let pw = if panel { scale(u, font_px(u) * 22 + 48) } else { 0 };
+        let pw = if preview { pw.min((rc.right - scale(u, 240)).max(rc.right / 2)) } else { pw };
         let height = (rc.bottom - sh - ly).max(0);
-        MoveWindow(u.list, 0, ly, (rc.right - pw).max(0), height, 1);
+        let left = (rc.right - pw).max(0);
+        let pane = if preview { u.preview.window(u.hwnd) } else { preview::close(u); null_mut() };
+        if pane.is_null() {
+            MoveWindow(u.list, 0, ly, left, height, 1);
+        } else {
+            let (lw, lh, px, py, vw, vh) = if left >= scale(u, 560) {
+                let vw = scale(u, 320);
+                (left - vw, height, left - vw, ly, vw, height)
+            } else {
+                let vh = height / 2;
+                (left, height - vh, 0, ly + height - vh, left, vh)
+            };
+            let flags = SWP_NOACTIVATE | SWP_NOZORDER;
+            let batch = BeginDeferWindowPos(2);
+            let batch = if batch.is_null() { batch } else { DeferWindowPos(batch, u.list, null_mut(), 0, ly, lw, lh, flags) };
+            let batch = if batch.is_null() { batch } else { DeferWindowPos(batch, pane, null_mut(), px, py, vw, vh, flags | SWP_SHOWWINDOW) };
+            if batch.is_null() || EndDeferWindowPos(batch) == 0 {
+                MoveWindow(u.list, 0, ly, lw, lh, 1);
+                SetWindowPos(pane, null_mut(), px, py, vw, vh, flags | SWP_SHOWWINDOW);
+            }
+            InvalidateRect(pane, null(), 0);
+        }
         panel::layout(u, rc.right - pw + m, ly, (pw - 2 * m).max(0), height);
         update_status(u);
     }
@@ -722,6 +758,7 @@ fn on_results(u: &Ui) {
     u.generations.set(r.generations);
     *u.note.borrow_mut() = r.note;
     *u.hits.borrow_mut() = r.hits;
+    u.preview.updating_list.set(true);
     unsafe {
         if fresh {
             SendMessageW(u.list, LVM_SETITEMCOUNT, count, 0);
@@ -731,11 +768,13 @@ fn on_results(u: &Ui) {
             }
         } else {
             SendMessageW(u.list, LVM_SETITEMCOUNT, count, (LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL) as isize);
-            let pos = selected.and_then(|h| u.hits.borrow().iter().position(|x| *x == h));
+            let pos = selected.and_then(|h| u.hits.borrow().position(h));
             set_selection(u, pos);
             InvalidateRect(u.list, null(), 0);
         }
     }
+    u.preview.updating_list.set(false);
+    preview::changed(u, true);
     update_status(u);
     if fresh {
         history::results(u)
@@ -752,10 +791,11 @@ fn selected_index(u: &Ui) -> Option<usize> {
 }
 
 fn selected_hit(u: &Ui) -> Option<Hit> {
-    selected_index(u).and_then(|i| u.hits.borrow().get(i).copied())
+    selected_index(u).and_then(|i| u.hits.borrow().get(i))
 }
 
 fn set_selection(u: &Ui, pos: Option<usize>) {
+    let updating = u.preview.updating_list.replace(true);
     unsafe {
         let mut it: LVITEMW = std::mem::zeroed();
         it.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
@@ -766,6 +806,8 @@ fn set_selection(u: &Ui, pos: Option<usize>) {
             SendMessageW(u.list, LVM_SETITEMSTATE, p, &it as *const _ as isize);
         }
     }
+    u.preview.updating_list.set(updating);
+    preview::changed(u, false);
 }
 
 fn update_status(u: &Ui) {
@@ -931,6 +973,7 @@ fn on_jobs(u: &Ui) {
             }
             jobs::Reply::Drag(ids, names) => drag::ready(u, ids, names),
             jobs::Reply::Type(key, images, icon, text) => type_ready(u, key, images, icon, text),
+            jobs::Reply::Preview(id, result) => preview::ready(u, id, result),
         }
     }
 }
@@ -1019,6 +1062,7 @@ fn show_window(u: &Ui) {
             ShowWindow(u.hwnd, SW_RESTORE);
         }
         history::arm(u);
+        preview::changed(u, false);
         SetForegroundWindow(u.hwnd);
         SetFocus(u.edit);
         SendMessageW(u.edit, EM_SETSEL, 0, -1);
@@ -1069,6 +1113,7 @@ dm: 대신 datemodified: 또는 date-modified:도 됩니다.
 ● 조건과 검색칸은 모두 적용됩니다. 날짜·크기가 0이면 해당 조건에서 빠집니다. 필터 초기화로 해제하세요.
 검색 → 최근 검색 (F4, Alt+↓, Ctrl+↑/↓) → 기록 지우기에서 열기 기록도 지울 수 있습니다.
 검색 → 자주 연 파일을 위에 표시 (이름 오름차순 앞 2,000개) · 보기 → 항상 위 (Ctrl+T)
+보기 → 미리보기 창 또는 검색칸 옆 미리보기 버튼 · Alt+P
 검색칸 선택 F3 / Ctrl+F / Alt+D · Enter로 목록 이동 · 더블클릭 또는 Enter로 열기
 경로 더블클릭 Ctrl+Enter · 우클릭 → 속성 Alt+Enter / 경로 복사 Ctrl+C 또는 Ctrl+Shift+C
 목록에서 끌어 놓기 · 우클릭 → 이름 바꾸기 F2 / 삭제 Delete (휴지통) · Shift+Delete 영구 삭제
@@ -1131,6 +1176,16 @@ fn on_command(u: &Ui, id: usize, code: u32) {
             sync_controls(u);
         }
         actions::RENAME => actions::begin(u),
+        preview::TOGGLE if code == 0 => {
+            {
+                let mut s = u.settings.borrow_mut();
+                s.preview = !s.preview;
+                save_settings(u, &s);
+            }
+            sync_preview(u, u.settings.borrow().preview);
+            layout(u);
+            preview::changed(u, false);
+        }
         actions::DELETE => actions::delete(u, false),
         actions::EDITOR if code == EN_KILLFOCUS => actions::finish(u, false),
         600..=670 => unsafe { panel::command(u, id, code) },
@@ -1281,6 +1336,12 @@ fn on_notify(u: &Ui, lparam: LPARAM) -> LRESULT {
         return 0;
     }
     match hdr.code {
+        LVN_ITEMCHANGED if !u.preview.hwnd.get().is_null() => {
+            let nm = unsafe { &*(lparam as *const NMLISTVIEW) };
+            if nm.uChanged & LVIF_STATE != 0 && (nm.uNewState ^ nm.uOldState) & LVIS_FOCUSED != 0 {
+                preview::changed(u, false);
+            }
+        }
         LVN_GETEMPTYMARKUP => unsafe {
             let empty = &mut *(lparam as *mut NMLVEMPTYMARKUP);
             let drives = u.drive_status.borrow();
@@ -1384,6 +1445,10 @@ fn handle_key(msg: &MSG) -> bool {
         if ctrl && alt {
             return false;
         }
+        if alt && !shift && key == VK_P {
+            if msg.lParam & (1 << 30) == 0 { on_command(&u, preview::TOGGLE, 0); }
+            return true;
+        }
         if !shift && ((alt && key == VK_D) || (!alt && ((ctrl && key == VK_F) || (!ctrl && key == VK_F3)))) {
             SetFocus(u.edit);
             SendMessageW(u.edit, EM_SETSEL, 0, -1);
@@ -1482,19 +1547,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             history::tick(&u);
             0
         }
+        WM_TIMER if wparam == preview::TIMER => {
+            preview::tick(&u);
+            0
+        }
         WM_SHOWWINDOW => {
             if wparam == 0 {
-                history::cancel(&u)
+                history::cancel(&u);
+                preview::pause(&u);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_SIZE => {
             if wparam == SIZE_MINIMIZED as usize {
-                history::cancel(&u)
+                history::cancel(&u);
+                preview::pause(&u);
             } else {
                 history::arm(&u)
             }
             layout(&u);
+            preview::changed(&u, false);
             0
         }
         WM_DPICHANGED => {
@@ -1554,6 +1626,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         m if m == WM_INDEX_CHANGED => {
             InvalidateRect(u.list, null(), 0);
             on_index_changed(&u);
+            preview::changed(&u, true);
             update_status(&u);
             0
         }
@@ -1623,6 +1696,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_DESTROY => {
             u.shared.hwnd.store(0, Ordering::Release);
+            preview::pause(&u);
             remember(&u);
             save_settings(&u, &u.settings.borrow());
             let _ = u.desktop.send(jobs::Desktop::Tray(hwnd as usize, false));

@@ -48,6 +48,12 @@ pub struct Query {
     pub kind: Kind,
 }
 
+pub(crate) enum Simple<'a> {
+    Name(&'a Pattern),
+    Ext(&'a [u8]),
+    Range(bool, &'a Bounds),
+}
+
 struct Term {
     negate: bool,
     on_path: bool,
@@ -133,7 +139,11 @@ impl Pattern {
     }
 
     pub fn matches_item(&self, seg: &Segment, idx: u32) -> bool {
-        self.matches(seg.folded(idx), seg.shadow(idx))
+        let folded = seg.folded(idx);
+        if self.chosung.is_none() && self.composing.is_none() {
+            return self.finder.find(folded).is_some();
+        }
+        self.matches(folded, seg.shadow_with_name(idx, folded))
     }
 
     /// Call `f` with each start position of an exact hit until it returns true.
@@ -256,6 +266,19 @@ impl Query {
 
     pub fn is_empty(&self) -> bool {
         self.terms.is_empty() && self.groups.is_empty() && self.kind == Kind::Any
+    }
+
+    pub(crate) fn simple(&self) -> Option<Simple<'_>> {
+        if self.kind != Kind::Any { return None; }
+        match (self.terms.as_slice(), self.groups.as_slice()) {
+            ([t], []) if !t.negate && !t.on_path => Some(Simple::Name(&t.pat)),
+            ([], [group]) => match group.as_slice() {
+                [(false, Test::Ext(es))] if es.len() == 1 => Some(Simple::Ext(&es[0])),
+                [(false, Test::Range(date, bounds))] => Some(Simple::Range(*date, bounds)),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     #[inline]

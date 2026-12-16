@@ -2,6 +2,7 @@
 //! Everything here is pure computation: no file system, no Win32, so it is
 //! testable and can never block on an outside process.
 
+mod columns;
 pub mod efu;
 pub mod proto;
 pub mod query;

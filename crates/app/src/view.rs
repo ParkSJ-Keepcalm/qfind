@@ -120,6 +120,7 @@ pub fn build_menu(drives: &[DriveState]) -> HMENU {
         add(sort, DESC, "내림차순");
         add(view, HIGHLIGHT, "찾은 글자 강조");
         add(view, TOP, "항상 위\tCtrl+T");
+        add(view, preview::TOGGLE, "미리보기 창\tAlt+P");
         let tools = sub(bar, "도구(&T)");
         add(tools, ID_RESCAN, "클라우드 드라이브 지금 다시 읽기\tF5");
         add(tools, ID_LIVE, "클라우드 실시간 반영");
@@ -167,6 +168,7 @@ pub fn sync_controls(u: &Ui) {
         check(search, HISTORY, s.history);
         check(GetSubMenu(bar, 3), ID_LIVE, s.cloud_live);
         check(view, PANEL, s.panel);
+        sync_preview(u, s.preview);
         for i in 1..5 {
             check(GetSubMenu(view, 2), COLUMN + i, s.hidden & (1 << i) == 0)
         }
@@ -178,6 +180,13 @@ pub fn sync_controls(u: &Ui) {
         for (i, &b) in u.filters[..10].iter().enumerate() {
             SendMessageW(b, BM_SETCHECK, (s.filters >> i) & 1, 0);
         }
+    }
+}
+
+pub fn sync_preview(u: &Ui, on: bool) {
+    unsafe {
+        CheckMenuItem(GetSubMenu(GetMenu(u.hwnd), 2), preview::TOGGLE as u32, if on { MF_CHECKED } else { MF_UNCHECKED });
+        SendMessageW(u.preview_toggle, BM_SETCHECK, on as usize, 0);
     }
 }
 
@@ -235,7 +244,7 @@ fn snapshot_row(shared: &Shared, hit: Hit, generation: u64) -> Result<Option<Row
     let raw = shared.try_index(|index| {
         let seg = model::live_segment(index, hit, generation)?;
         let i = hit.idx();
-        Some((shared.version.load(Ordering::Acquire), seg.display_name(i).to_owned(),
+        Some((shared.version.load(Ordering::Acquire), seg.display_name(i),
             seg.display_parent_path(i).unwrap_or_default(), seg.is_dir(i), seg.size(i), seg.mtime(i)))
     })?;
     Ok(raw.map(|(version, name, parent, dir, size, time)| {
@@ -246,7 +255,7 @@ fn snapshot_row(shared: &Shared, hit: Hit, generation: u64) -> Result<Option<Row
 }
 
 fn row_data(u: &Ui, row: usize) -> Option<Rc<Row>> {
-    let h = *u.hits.borrow().get(row)?;
+    let h = u.hits.borrow().get(row)?;
     let generation = u.generations.get()[h.drive() as usize];
     let key = (h, generation);
     let (top, bottom) = unsafe {
@@ -260,7 +269,7 @@ fn row_data(u: &Ui, row: usize) -> Option<Rc<Row>> {
         let hits = u.hits.borrow();
         let generations = u.generations.get();
         cache.rows.retain(|&(hit, gen), (i, _)| {
-            (top..bottom).contains(i) && hits.get(*i) == Some(&hit) && generations[hit.drive() as usize] == gen
+            (top..bottom).contains(i) && hits.get(*i) == Some(hit) && generations[hit.drive() as usize] == gen
         });
         cache.text_bytes = cache.rows.values().map(|(_, data)| data.text_bytes()).sum();
     }
