@@ -1,0 +1,19 @@
+[package]
+name = "qfind-service"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "qfind-svc"
+path = "src/main.rs"
+
+[dependencies]
+qfind-core = { path = "../core" }
+qfind-win = { path = "../win" }
+qfind-ipc = { path = "../ipc" }
+windows-service = "0.7"
+
+[dependencies.windows-sys]
+version = "0.59"
+features = ["Win32_Foundation", "Win32_System_Threading"]

@@ -1,0 +1,9 @@
+[package]
+name = "qfind-scan"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+qfind-core = { path = "../core" }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

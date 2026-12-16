@@ -1,0 +1,11 @@
+[package]
+name = "qfind-tools"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+qfind-core = { path = "../core" }
+qfind-win = { path = "../win" }
+qfind-ipc = { path = "../ipc" }
+unicode-normalization.workspace = true

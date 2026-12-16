@@ -1,0 +1,8 @@
+/target/
+# Working notes, run logs and machine-specific measurements (not published).
+/reviews/
+*.log
+*.efu
+*.idx
+*.tmp
+/dist/

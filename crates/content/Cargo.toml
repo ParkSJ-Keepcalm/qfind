@@ -1,0 +1,18 @@
+[package]
+name = "qfind-content"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+cfb = "0.17"
+encoding_rs = "0.8"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+lopdf = "0.34"
+quick-xml = "0.37"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Storage_FileSystem",
+] }

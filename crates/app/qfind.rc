@@ -1,0 +1,2 @@
+// Resource id 1 = app icon (Explorer shows the first icon of the exe).
+1 ICON "qfind.ico"
