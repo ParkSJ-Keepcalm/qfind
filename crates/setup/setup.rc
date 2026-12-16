@@ -1,0 +1,15 @@
+#pragma code_page(65001)
+1 ICON "../app/qfind.ico"
+1 24 "setup.manifest"
+
+100 DIALOGEX 0, 0, 252, 98
+STYLE 0x80C808C8
+CAPTION "qfind 설치"
+FONT 9, "Malgun Gothic"
+BEGIN
+    LTEXT "qfind 검색 앱과 로컬 파일 색인 서비스를 설치합니다.", -1, 12, 13, 230, 22
+    AUTOCHECKBOX "부팅 시 자동 실행", 101, 12, 40, 160, 14
+    PUSHBUTTON "제거", 102, 12, 68, 54, 19
+    DEFPUSHBUTTON "설치", 1, 126, 68, 54, 19
+    PUSHBUTTON "취소", 2, 186, 68, 54, 19
+END

@@ -1,10 +1,14 @@
 [workspace]
 members = ["crates/*"]
+default-members = [
+    "crates/app", "crates/content", "crates/core", "crates/ipc",
+    "crates/scan", "crates/service", "crates/tools", "crates/win",
+]
 resolver = "2"
 
 [workspace.package]
 edition = "2021"
-version = "0.1.0"
+version = "0.1.1"
 license = "MIT"
 
 [workspace.dependencies]

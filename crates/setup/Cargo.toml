@@ -1,0 +1,21 @@
+[package]
+name = "qfind-setup"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "qfind-setup"
+path = "src/main.rs"
+# The executable requires UAC and prebuilt release payloads.
+test = false
+bench = false
+
+[dependencies.windows-sys]
+version = "0.59"
+features = [
+    "Win32_Foundation", "Win32_Security", "Win32_System_Threading",
+    "Win32_System_Registry", "Win32_System_Services", "Win32_System_LibraryLoader",
+    "Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Controls", "Win32_UI_Shell", "Win32_System_Com",
+]

@@ -13,16 +13,15 @@
 
 ## 설치
 
-1. [Releases](../../releases)에서 `qfind-x.y.z.zip`을 받아 압축을 풉니다.
-2. 그 폴더에서 PowerShell을 열고 실행합니다.
-   ```
-   powershell -ExecutionPolicy Bypass -File install.ps1
-   ```
-   관리자 권한 확인 창이 한 번 뜹니다(로컬 드라이브 색인 서비스 설치용).
-3. Windows가 "알 수 없는 게시자" 경고를 띄우면 **추가 정보 → 실행**을 누릅니다.
-   (코드 서명을 하지 않은 개인 프로젝트라서 나오는 경고입니다.)
+1. [Releases](../../releases)에서 `qfind-setup-x.y.z.exe`를 받아 실행합니다.
+2. 코드 서명이 없어 Windows SmartScreen 경고가 뜰 수 있습니다. 다운로드 출처를 확인한 후
+   **추가 정보 → 실행**을 누르고 로컬 색인 서비스 설치를 위한 관리자 권한을 허용합니다.
+3. **부팅 시 자동 실행** 여부를 선택하고 **설치**를 누릅니다. 설치 후 Ctrl+Alt+F로 검색 창을 엽니다.
 
-제거: 같은 폴더에서 `uninstall.ps1`을 실행합니다. 내 파일은 건드리지 않습니다.
+제거하려면 **설정 → 앱 → 설치된 앱 → qfind → 제거**를 선택합니다.
+자동 실행 항목과 사용자 설정은 현재 데스크톱 사용자 계정에서만 삭제됩니다.
+스크립트에서는 `/S`로 자동 설치하거나 `/uninstall /S`로 자동 제거할 수 있습니다.
+두 경우 모두 로그인한 사용자의 Windows 탐색기가 필요합니다.
 
 ## 검색 문법
 
@@ -59,6 +58,16 @@ Rust (stable, MSVC)와 Windows SDK가 필요합니다.
 cargo build --release
 cargo test --workspace
 ```
+
+설치 파일은 먼저 빌드한 실행 파일 네 개를 포함합니다.
+
+```
+cargo build --release --workspace --exclude qfind-setup
+cargo build --release -p qfind-setup
+```
+
+실행 파일 위치는 기본적으로 저장소의 `target/release`이며 `QFIND_PAYLOAD_DIR`로 변경할 수 있습니다.
+PowerShell에서 `.\scripts\package.ps1`을 실행하면 두 단계를 거쳐 `dist`에 버전별 설치 파일과 기존 방식의 ZIP을 만듭니다.
 
 ## 라이선스
 

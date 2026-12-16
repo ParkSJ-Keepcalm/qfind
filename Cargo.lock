@@ -432,7 +432,7 @@ dependencies = [
 
 [[package]]
 name = "qfind-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "qfind-core",
  "qfind-ipc",
@@ -442,7 +442,7 @@ dependencies = [
 
 [[package]]
 name = "qfind-content"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cfb",
  "encoding_rs",
@@ -455,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "qfind-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "memchr",
  "rayon",
@@ -464,14 +464,14 @@ dependencies = [
 
 [[package]]
 name = "qfind-ipc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "qfind-scan"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "qfind-core",
  "windows-sys 0.59.0",
@@ -479,7 +479,7 @@ dependencies = [
 
 [[package]]
 name = "qfind-service"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "qfind-core",
  "qfind-ipc",
@@ -489,18 +489,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "qfind-setup"
+version = "0.1.1"
+dependencies = [
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "qfind-tools"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "qfind-core",
  "qfind-ipc",
  "qfind-win",
  "unicode-normalization",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "qfind-win"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "qfind-core",
  "windows-sys 0.59.0",

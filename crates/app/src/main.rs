@@ -126,6 +126,29 @@ fn ui() -> Option<Rc<Ui>> {
 }
 
 fn main() {
+    // Setup runs this short-lived process with the desktop user's token.
+    if let Some(arg) = std::env::args().nth(1) {
+        if matches!(arg.as_str(), "--enable-autostart" | "--disable-autostart" | "--cleanup-user") {
+            if !startup::set(arg == "--enable-autostart") {
+                std::process::exit(1);
+            }
+            if arg == "--cleanup-user" {
+                let Some(base) = std::env::var_os("APPDATA") else { std::process::exit(2) };
+                let dir = std::path::PathBuf::from(base).join("qfind");
+                if !dir.is_absolute() || std::fs::remove_dir_all(dir)
+                    .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
+                    std::process::exit(2);
+                }
+            } else if !settings::path().is_file() {
+                // Mark first run complete so it won't override an unchecked box.
+                Settings::default().save();
+                if !settings::path().is_file() {
+                    std::process::exit(3);
+                }
+            }
+            return;
+        }
+    }
     let background = std::env::args().any(|a| a == "--background");
     unsafe {
         // One window per user session: a second start just shows the first.
