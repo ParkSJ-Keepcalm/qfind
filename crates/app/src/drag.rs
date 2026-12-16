@@ -89,29 +89,41 @@ impl Drop for Data {
     }
 }
 
+pub struct Pidl(usize);
+
+impl Drop for Pidl {
+    fn drop(&mut self) {
+        unsafe { CoTaskMemFree(self.0 as _) };
+    }
+}
+
 pub fn begin(u: &Ui) {
-    if !u.ole {
+    if !u.ole || u.drag_pending.get() {
         return;
     }
-    // Snapshot before Shell calls, which may pump messages.
-    let mut paths = Vec::new();
-    let mut row = usize::MAX;
-    for _ in 0..1000 {
-        let i = unsafe { SendMessageW(u.list, LVM_GETNEXTITEM, row, LVNI_SELECTED as isize) };
-        if i < 0 {
-            break;
-        }
-        row = i as usize;
-        if let Some(path) = u.hits.borrow().get(row).and_then(|&h| full_path(u, h)) {
-            paths.push(path);
-        }
-    }
+    let paths = actions::selection(u, 1000).into_iter().map(|(_, _, path)| path).collect::<Vec<_>>();
     if paths.is_empty() {
         return;
     }
     history::record(u);
+    u.drag_pending.set(true);
+    u.drag_cancelled.set(false);
+    let replies = u.replies.clone();
+    jobs::shell_thread("drag paths", move || {
+        let (ids, names) = parse_paths(paths);
+        replies.post(jobs::Reply::Drag(ids, names));
+    });
+}
+
+pub fn ready(u: &Ui, ids: Vec<Pidl>, names: Vec<u16>) {
+    u.drag_pending.set(false);
     unsafe {
-        let Some(data) = shell_data(paths) else { return };
+        if u.drag_cancelled.get() || GetAsyncKeyState(VK_LBUTTON as i32) >= 0
+            || GetForegroundWindow() != u.hwnd
+        {
+            return;
+        }
+        let Some(data) = shell_data(ids, names) else { return };
         let source = Box::into_raw(Box::new(Source { table: &TABLE, refs: AtomicU32::new(1) }));
         let mut effect = 0;
         DoDragDrop(data.0, source.cast(), DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &mut effect);
@@ -119,24 +131,29 @@ pub fn begin(u: &Ui) {
     }
 }
 
-unsafe fn shell_data(paths: Vec<String>) -> Option<Data> {
+fn parse_paths(paths: Vec<String>) -> (Vec<Pidl>, Vec<u16>) {
     let mut ids = Vec::new();
     let mut names = Vec::new();
     for path in paths {
         let mut id = null_mut();
-        if SHParseDisplayName(w(&path).as_ptr(), null_mut(), &mut id, 0, null_mut()) >= 0 && !id.is_null() {
-            ids.push(id.cast_const());
+        if unsafe { SHParseDisplayName(w(&path).as_ptr(), null_mut(), &mut id, 0, null_mut()) } >= 0
+            && !id.is_null()
+        {
+            ids.push(Pidl(id as usize));
             names.extend(w(&path));
         }
     }
-    if ids.is_empty() {
+    (ids, names)
+}
+
+unsafe fn shell_data(pidls: Vec<Pidl>, mut names: Vec<u16>) -> Option<Data> {
+    if pidls.is_empty() {
         return None;
     }
+    let ids = pidls.iter().map(|id| id.0 as *const _).collect::<Vec<_>>();
     let mut data = null_mut();
     let hr = SHCreateDataObject(null(), ids.len() as u32, ids.as_ptr(), null_mut(), &DATA, &mut data);
-    for id in ids {
-        CoTaskMemFree(id.cast())
-    }
+    drop(pidls);
     if hr < 0 || data.is_null() {
         return None;
     }
@@ -183,7 +200,8 @@ fn shell_drop_from_different_folders() {
     let paths = ["Cargo.toml", "src/main.rs"].map(|p| root.join(p).to_string_lossy().replace('/', "\\"));
     unsafe {
         assert!(OleInitialize(null()) >= 0);
-        let data = shell_data(paths.to_vec()).unwrap();
+        let (ids, names) = parse_paths(paths.to_vec());
+        let data = shell_data(ids, names).unwrap();
         let format = drop_format();
         let mut medium = std::mem::zeroed();
         assert_eq!((data.table().get_data)(data.0, &format, &mut medium), S_OK);

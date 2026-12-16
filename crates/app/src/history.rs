@@ -89,24 +89,22 @@ pub fn record(u: &Ui) {
     let mut h = u.history.borrow_mut();
     h.pending = false;
     if h.insert(query) {
-        let _ = fs::create_dir_all(settings::app_dir());
-        let _ = fs::write(path(), h.items.join("\n"));
+        let _ = u.disk.send(jobs::Disk::History(h.items.join("\n")));
     }
 }
 pub fn clear(u: &Ui) {
     cancel(u);
     *u.history.borrow_mut() = History::default();
-    if let Err(e) = fs::remove_file(path()) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            unsafe {
-                MessageBoxW(
-                    u.hwnd,
-                    w("검색 기록 파일을 지울 수 없습니다.").as_ptr(),
-                    w("qfind").as_ptr(),
-                    MB_ICONWARNING,
-                );
-            }
-        }
+    let _ = u.disk.send(jobs::Disk::ClearHistory);
+}
+pub fn save(text: String) {
+    let _ = fs::create_dir_all(settings::app_dir());
+    let _ = fs::write(path(), text);
+}
+pub fn remove_file() -> bool {
+    match fs::remove_file(path()) {
+        Ok(()) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     }
 }
 fn apply(u: &Ui, q: &str) {

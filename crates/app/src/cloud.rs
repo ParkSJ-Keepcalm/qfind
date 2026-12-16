@@ -56,7 +56,7 @@ pub fn kill_on_close_job() -> Option<isize> {
 
 /// Load cached lists right away, then rescan every drive in turn, forever.
 /// `wake` lets the UI ask for an immediate rescan.
-pub fn run(shared: Arc<Shared>, drives: Vec<u8>, minutes: u32, wake: mpsc::Receiver<()>) {
+pub fn run(shared: Arc<Shared>, drives: Vec<u8>, minutes: u32, wake: mpsc::Receiver<Option<u8>>) {
     let job = kill_on_close_job();
     let watches: Vec<_> = drives.into_iter().map(|d| {
         let watch = crate::watch::start(shared.clone(), d, job);
@@ -65,10 +65,11 @@ pub fn run(shared: Arc<Shared>, drives: Vec<u8>, minutes: u32, wake: mpsc::Recei
     }).collect();
     let worker = std::env::current_exe().ok().map(|p| p.with_file_name("qfind-scan-worker.exe"));
     let mut next = Instant::now();
-    let mut all = true;
+    let mut requested = u32::MAX;
     loop {
+        let all = requested == u32::MAX;
         for (d, watch) in &watches {
-            if !all && !watch.requested() { continue }
+            if requested & (1 << d) == 0 && !watch.requested() { continue }
             watch.begin_scan();
             match &worker {
                 Some(w) if w.exists() => scan_one(&shared, *d, w, job, watch),
@@ -76,9 +77,14 @@ pub fn run(shared: Arc<Shared>, drives: Vec<u8>, minutes: u32, wake: mpsc::Recei
             }
             watch.end_scan();
         }
-        if all { next = Instant::now() + Duration::from_secs(minutes as u64 * 60) }
-        all = wake.recv_timeout(Duration::from_millis(250)).is_ok() || Instant::now() >= next;
-        while wake.try_recv().is_ok() { all = true }
+        if all { next = Instant::now() + Duration::from_secs(minutes as u64 * 60); }
+        requested = if Instant::now() >= next { u32::MAX } else { 0 };
+        if let Ok(first) = wake.recv_timeout(Duration::from_millis(250)) {
+            for drive in std::iter::once(first).chain(wake.try_iter()) {
+                requested |= drive.map_or(u32::MAX, |d| 1 << d);
+            }
+        }
+        if Instant::now() >= next { requested = u32::MAX; }
     }
 }
 

@@ -1,11 +1,11 @@
 //! State shared between the UI thread and the background threads.
 //!
 //! Lock order (never take them the other way round): `index` before `drives`.
-//! The UI thread only ever takes short read locks.
+//! The UI thread only attempts nonblocking reads.
 
-use qfind_core::search::Index;
+use qfind_core::{search::{Hit, Index}, segment::Segment};
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, RwLock, TryLockError};
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 /// Background -> UI notifications (lparam/wparam unused).
@@ -14,6 +14,15 @@ pub const WM_RESULTS: u32 = WM_APP + 2;
 pub const WM_STATUS: u32 = WM_APP + 3;
 pub const WM_TRAY: u32 = WM_APP + 4;
 pub const WM_SHOW_ME: u32 = WM_APP + 5;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Busy;
+
+pub fn live_segment(index: &Index, hit: Hit, generation: u64) -> Option<&Segment> {
+    let seg = index.seg(hit.drive())?;
+    (index.generation(hit.drive()) == generation && (hit.idx() as usize) < seg.len() && seg.is_live(hit.idx()))
+        .then_some(seg)
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct DriveState {
@@ -51,10 +60,19 @@ impl Shared {
         }
     }
 
-    pub fn index_changed(&self) {
-        self.version.fetch_add(1, Ordering::AcqRel);
-        self.post(WM_INDEX_CHANGED);
+    pub fn try_index<T>(&self, read: impl FnOnce(&Index) -> T) -> Result<T, Busy> {
+        let index = match self.index.try_read() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return Err(Busy),
+        };
+        Ok(read(&index))
     }
+
+    pub fn index_changed(&self) {
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
 
     pub fn set_status(&self, drive: u8, status: impl Into<String>, items: Option<u64>) {
         let mut d = self.drives.lock().unwrap_or_else(|e| e.into_inner());

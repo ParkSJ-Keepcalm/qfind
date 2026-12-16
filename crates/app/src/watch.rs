@@ -1,4 +1,4 @@
-use crate::model::Shared;
+use crate::model::{Shared, WM_INDEX_CHANGED};
 use qfind_core::segment::{filetime_to_secs, flag, Segment, NONE};
 use qfind_core::text::fold;
 use std::collections::HashMap;
@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::System::{JobObjects::AssignProcessToJobObject, Threading::CREATE_NO_WINDOW};
 
 const LIMIT: usize = 5000;
+const WRITE_BATCH: usize = 64;
 const BATCH: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, PartialEq)]
@@ -96,7 +97,9 @@ impl Children {
         let pos = self.ranges.partition_point(|r| r.0 < parent);
         self.ranges[pos..].iter().take_while(move |r| r.0 == parent)
             .flat_map(|&(_, a, b)| a..b)
-            .chain(self.extra.get(&parent).into_iter().flatten().copied())
+            .chain(self.extra.get(&parent).into_iter().flatten().copied().filter(move |&i| {
+                !self.ranges[pos..].iter().take_while(|r| r.0 == parent).any(|&(_, a, b)| (a..b).contains(&i))
+            }))
             .filter(move |&i| s.is_live(i) && s.parent(i) == parent)
     }
 
@@ -112,6 +115,17 @@ impl Children {
             parent = idx.filter(|&i| s.is_dir(i)).ok_or(())?;
         }
         Err(())
+    }
+
+    fn delete_order(&self, s: &Segment, path: &str) -> Result<Vec<u32>, ()> {
+        let Some(root) = self.lookup(s, path)?.2 else { return Ok(Vec::new()) };
+        let mut items = vec![root];
+        let mut i = 0;
+        while let Some(&item) = items.get(i) {
+            if s.is_dir(item) { items.extend(self.children(s, item)); }
+            i += 1;
+        }
+        Ok(items)
     }
 
     fn apply(&mut self, s: &mut Segment, event: &Event) -> Result<(), ()> {
@@ -135,14 +149,7 @@ impl Children {
                 s.set_meta(i, s.flags(i), *time);
             }
             Event::Delete(p) => {
-                if let Some(i) = self.lookup(s, p)?.2 {
-                    let mut pending = vec![i];
-                    while let Some(j) = pending.pop() {
-                        if !s.is_live(j) { continue }
-                        if s.is_dir(j) { pending.extend(self.children(s, j)) }
-                        s.delete(j);
-                    }
-                }
+                for i in self.delete_order(s, p)?.into_iter().rev() { s.delete(i); }
             }
             Event::Rename(a, b) => {
                 let (parent, name, dest) = self.lookup(s, b)?;
@@ -158,7 +165,8 @@ impl Children {
                         ancestor = s.parent(ancestor);
                     }
                     if !s.set_parent(i, parent) { return Err(()) }
-                    self.extra.entry(parent).or_default().push(i);
+                    let children = self.extra.entry(parent).or_default();
+                    if !children.contains(&i) { children.push(i); }
                 }
                 s.rename(i, name).map_err(|_| ())?;
             }
@@ -202,11 +210,16 @@ impl Watch {
             state.lookup = Some(lookup);
         }
         let n = seg.live_count() as u64;
-        let old = shared.index.write().unwrap_or_else(|e| e.into_inner()).put(seg);
+        let old = {
+            let mut index = shared.index.write().unwrap_or_else(|e| e.into_inner());
+            let old = index.put(seg);
+            shared.index_changed();
+            old
+        };
         shared.set_status(drive, label, Some(n));
         drop(state);
         drop(old);
-        shared.index_changed();
+        shared.post(WM_INDEX_CHANGED);
     }
 
     fn flush(&self, shared: &Shared, drive: u8, events: Vec<Event>) {
@@ -228,17 +241,40 @@ impl Watch {
             let index = shared.index.read().unwrap_or_else(|e| e.into_inner());
             Children::build(index.seg(drive).unwrap())
         });
-        let mut index = shared.index.write().unwrap_or_else(|e| e.into_inner());
-        let seg = index.seg_mut(drive).unwrap();
-        for e in events {
-            if lookup.apply(seg, &e).is_err() { self.dirty.store(true, Ordering::Release) }
+        for batch in events.split_inclusive(|e| matches!(e, Event::Delete(_))) {
+            let (delete, edits) = match batch.split_last() {
+                Some((Event::Delete(path), edits)) => (Some(path), edits),
+                _ => (None, batch),
+            };
+            for edits in edits.chunks(WRITE_BATCH) {
+                let mut index = shared.index.write().unwrap_or_else(|e| e.into_inner());
+                let seg = index.seg_mut(drive).unwrap();
+                for e in edits {
+                    if lookup.apply(seg, e).is_err() { self.dirty.store(true, Ordering::Release) }
+                }
+                shared.index_changed();
+            }
+            if let Some(path) = delete {
+                let items = {
+                    let index = shared.index.read().unwrap_or_else(|e| e.into_inner());
+                    lookup.delete_order(index.seg(drive).unwrap(), path)
+                };
+                match items {
+                    Ok(items) => for items in items.rchunks(WRITE_BATCH) {
+                        let mut index = shared.index.write().unwrap_or_else(|e| e.into_inner());
+                        let seg = index.seg_mut(drive).unwrap();
+                        for &i in items.iter().rev() { seg.delete(i); }
+                        shared.index_changed();
+                    },
+                    Err(()) => self.dirty.store(true, Ordering::Release),
+                }
+            }
         }
-        let n = seg.live_count() as u64;
-        drop(index);
+        let n = shared.index.read().unwrap_or_else(|e| e.into_inner()).seg(drive).unwrap().live_count() as u64;
         if let Some(d) = shared.drives.lock().unwrap().iter_mut().find(|d| d.drive == drive) {
             d.items = n;
         }
-        shared.index_changed();
+        shared.post(WM_INDEX_CHANGED);
     }
 }
 

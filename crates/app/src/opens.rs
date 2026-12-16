@@ -6,7 +6,7 @@ use std::{
     time::SystemTime,
 };
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Opens {
     entries: HashMap<String, (u64, u64)>,
     // Avoid constructing paths for names that have never been opened.
@@ -48,6 +48,8 @@ impl Opens {
     }
     pub fn record(&mut self, path: String) {
         self.bump(path, SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs());
+    }
+    pub fn save(&self) {
         let mut text = String::new();
         use std::fmt::Write;
         for (p, (n, t)) in &self.entries {
@@ -59,20 +61,19 @@ impl Opens {
             let _ = fs::rename(tmp, file());
         }
     }
-    pub fn clear(&mut self) -> bool {
-        self.entries.clear();
-        self.names.clear();
+    pub fn remove_file() -> bool {
         match fs::remove_file(file()) {
             Ok(()) => true,
             Err(e) => e.kind() == std::io::ErrorKind::NotFound,
         }
     }
-    pub fn rank(&self, index: &Index, hits: &mut [Hit]) {
+    pub fn rank(&self, index: &Index, hits: &mut [Hit], poll: impl Fn()) {
         if self.entries.is_empty() {
             return;
         }
         let n = hits.len().min(2000);
         hits[..n].sort_by_cached_key(|h| {
+            poll();
             let path = index
                 .seg(h.drive())
                 .filter(|s| self.names.contains(s.display_name(h.idx())))
@@ -109,6 +110,6 @@ fn ranking() {
     }
     let mut index = Index::default();
     index.put(s);
-    opens.rank(&index, &mut hits);
+    opens.rank(&index, &mut hits, || {});
     assert_eq!(hits.iter().map(|h| h.idx()).collect::<Vec<_>>(), [3, 1, 0, 2]);
 }

@@ -208,71 +208,211 @@ pub fn widths(u: &Ui) {
     }
 }
 
-pub type Types = HashMap<Option<String>, (i32, String)>;
+const ROW_LIMIT: usize = 256;
+const ROW_BYTES: usize = 512 * 1024;
+const TYPE_LIMIT: usize = ROW_LIMIT;
 
-// Use only synthetic names. Never give the shell an indexed path.
-pub fn file_type(u: &Ui, row: usize) -> (i32, String) {
-    let key = {
-        let Some(h) = u.hits.borrow().get(row).copied() else { return (-2, String::new()) };
-        let index = u.shared.index.read().unwrap_or_else(|e| e.into_inner());
-        let Some(seg) = index.seg(h.drive()) else { return (-2, String::new()) };
-        let i = h.idx();
-        if i as usize >= seg.len() || !seg.is_live(i) {
-            return (-2, String::new());
-        }
-        if seg.is_dir(i) {
-            None
-        } else {
-            Some(seg.display_name(i).rsplit_once('.').map_or(String::new(), |(_, ext)| ext.to_lowercase()))
-        }
-    };
-    if let Some(v) = u.types.borrow().get(&key) {
-        return v.clone();
-    }
-    let (name, attrs) = match &key {
-        None => ("folder".into(), FILE_ATTRIBUTE_DIRECTORY),
-        Some(ext) if !ext.is_empty() && !ext.contains(['\\', '/', ':']) => {
-            (format!("file.{ext}"), FILE_ATTRIBUTE_NORMAL)
-        }
-        _ => ("file".into(), FILE_ATTRIBUTE_NORMAL),
-    };
-    unsafe {
-        let mut info: SHFILEINFOW = std::mem::zeroed();
-        let images = SHGetFileInfoW(
-            w(&name).as_ptr(),
-            attrs,
-            &mut info,
-            std::mem::size_of_val(&info) as u32,
-            SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES | SHGFI_TYPENAME,
-        );
-        let label = info.szTypeName;
-        let value = (
-            if images == 0 { -2 } else { info.iIcon },
-            String::from_utf16_lossy(label.split(|&c| c == 0).next().unwrap_or_default()),
-        );
-        u.types.borrow_mut().insert(key, value.clone());
-        value
+#[derive(Default)]
+pub struct Rows {
+    viewport: (usize, usize),
+    text_bytes: usize,
+    rows: HashMap<(Hit, u64), (usize, Rc<Row>)>,
+}
+
+pub struct Row {
+    version: u64,
+    text: [String; 5],
+    kind: Option<String>,
+}
+
+impl Row {
+    fn text_bytes(&self) -> usize {
+        self.text.iter().map(String::capacity).sum::<usize>() + self.kind.as_ref().map_or(0, String::capacity)
     }
 }
-pub fn attach_icons(u: &Ui) {
-    unsafe {
-        u.icons_attached.set(true);
-        let mut info: SHFILEINFOW = std::mem::zeroed();
-        let images = SHGetFileInfoW(
-            w("file").as_ptr(),
-            FILE_ATTRIBUTE_NORMAL,
-            &mut info,
-            std::mem::size_of_val(&info) as u32,
-            SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
-        );
-        SendMessageW(u.list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, images as isize);
-        u.types.borrow_mut().clear();
+
+fn snapshot_row(shared: &Shared, hit: Hit, generation: u64) -> Result<Option<Row>, model::Busy> {
+    let raw = shared.try_index(|index| {
+        let seg = model::live_segment(index, hit, generation)?;
+        let i = hit.idx();
+        Some((shared.version.load(Ordering::Acquire), seg.display_name(i).to_owned(),
+            seg.display_parent_path(i).unwrap_or_default(), seg.is_dir(i), seg.size(i), seg.mtime(i)))
+    })?;
+    Ok(raw.map(|(version, name, parent, dir, size, time)| {
+        let kind = (!dir).then(|| name.rsplit_once('.').map_or(String::new(), |(_, ext)| ext.to_lowercase()));
+        let size = if dir { String::new() } else { fmt_size(size) };
+        Row { version, text: [name, parent, String::new(), size, fmt_time(time)], kind }
+    }))
+}
+
+fn row_data(u: &Ui, row: usize) -> Option<Rc<Row>> {
+    let h = *u.hits.borrow().get(row)?;
+    let generation = u.generations.get()[h.drive() as usize];
+    let key = (h, generation);
+    let (top, bottom) = unsafe {
+        let top = SendMessageW(u.list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+        let count = SendMessageW(u.list, LVM_GETCOUNTPERPAGE, 0, 0).max(0) as usize;
+        (top, top + (count + 1).min(ROW_LIMIT))
+    };
+    let mut cache = u.rows.borrow_mut();
+    if cache.viewport != (top, bottom) {
+        cache.viewport = (top, bottom);
+        let hits = u.hits.borrow();
+        let generations = u.generations.get();
+        cache.rows.retain(|&(hit, gen), (i, _)| {
+            (top..bottom).contains(i) && hits.get(*i) == Some(&hit) && generations[hit.drive() as usize] == gen
+        });
+        cache.text_bytes = cache.rows.values().map(|(_, data)| data.text_bytes()).sum();
     }
+    let old = cache.rows.get(&key).map(|(_, data)| data.clone());
+    if old.as_ref().is_some_and(|data| data.version == u.shared.version.load(Ordering::Acquire)) {
+        return old;
+    }
+    match snapshot_row(&u.shared, h, generation) {
+        Ok(Some(data)) => {
+            let data = Rc::new(data);
+            if (top..bottom).contains(&row) {
+                if let Some((_, old)) = cache.rows.remove(&key) {
+                    cache.text_bytes -= old.text_bytes();
+                }
+                let bytes = data.text_bytes();
+                if bytes <= ROW_BYTES {
+                    if cache.rows.len() == ROW_LIMIT || cache.text_bytes + bytes > ROW_BYTES {
+                        cache.rows.clear();
+                        cache.text_bytes = 0;
+                    }
+                    cache.rows.insert(key, (row, data.clone()));
+                    cache.text_bytes += bytes;
+                }
+            }
+            Some(data)
+        }
+        Ok(None) => {
+            if let Some((_, old)) = cache.rows.remove(&key) {
+                cache.text_bytes -= old.text_bytes();
+            }
+            None
+        }
+        Err(model::Busy) => {
+            retry_ui(u, RETRY_PAINT);
+            old
+        }
+    }
+}
+
+pub fn cell_text(u: &Ui, row: usize, col: i32) -> String {
+    if col == 2 {
+        return file_type(u, row).1;
+    }
+    row_data(u, row).and_then(|data| data.text.get(col as usize).cloned()).unwrap_or_default()
+}
+
+#[derive(Default)]
+pub struct Types {
+    values: HashMap<Option<String>, (i32, String)>,
+    pending: std::collections::HashSet<Option<String>>,
+}
+
+pub fn file_type(u: &Ui, row: usize) -> (i32, String) {
+    let Some(data) = row_data(u, row) else { return (-2, String::new()) };
+    let mut types = u.types.borrow_mut();
+    if let Some(v) = types.values.get(&data.kind) {
+        return v.clone();
+    }
+    if types.pending.len() < TYPE_LIMIT && !types.pending.contains(&data.kind)
+        && u.type_requests.try_send(data.kind.clone()).is_ok()
+    {
+        types.pending.insert(data.kind.clone());
+    }
+    (-2, String::new())
+}
+
+pub fn start_types(replies: jobs::Replies) -> mpsc::SyncSender<Option<String>> {
+    let (tx, rx) = mpsc::sync_channel::<Option<String>>(32);
+    jobs::shell_thread("file types", move || {
+        while let Ok(key) = rx.recv() {
+            let (name, attrs) = match &key {
+                None => ("folder".into(), FILE_ATTRIBUTE_DIRECTORY),
+                Some(ext) if !ext.is_empty() && !ext.contains(['\\', '/', ':']) => {
+                    (format!("file.{ext}"), FILE_ATTRIBUTE_NORMAL)
+                }
+                _ => ("file".into(), FILE_ATTRIBUTE_NORMAL),
+            };
+            // Resolve an association from a synthetic filename, never a real path.
+            unsafe {
+                let mut info: SHFILEINFOW = std::mem::zeroed();
+                let images = SHGetFileInfoW(
+                    w(&name).as_ptr(), attrs, &mut info, std::mem::size_of_val(&info) as u32,
+                    SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES | SHGFI_TYPENAME,
+                );
+                let label = String::from_utf16_lossy(info.szTypeName.split(|&c| c == 0).next().unwrap_or_default());
+                replies.post(jobs::Reply::Type(key, images, if images == 0 { -2 } else { info.iIcon }, label));
+            }
+        }
+    });
+    tx
+}
+
+pub fn type_ready(u: &Ui, key: Option<String>, images: usize, icon: i32, text: String) {
+    {
+        let mut types = u.types.borrow_mut();
+        types.pending.remove(&key);
+        if types.values.len() == TYPE_LIMIT {
+            let old = types.values.keys().next().unwrap().clone();
+            types.values.remove(&old);
+        }
+        types.values.insert(key, (icon, text));
+    }
+    if images != 0 && !u.icons_attached.replace(true) {
+        unsafe { SendMessageW(u.list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, images as isize) };
+    }
+    retry_ui(u, RETRY_PAINT);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ui_reads_return_busy_under_a_writer() {
+        let shared = Shared::new(vec![]);
+        let h = Hit::new(2, 0).unwrap();
+        std::thread::scope(|scope| {
+            let (held, ready) = mpsc::channel();
+            let (done, release) = mpsc::channel();
+            let owner = &shared;
+            scope.spawn(move || {
+                let _writer = owner.index.write().unwrap();
+                held.send(()).unwrap();
+                let _ = release.recv();
+            });
+            ready.recv().unwrap();
+            let (tx, rx) = mpsc::channel();
+            scope.spawn(move || {
+                let row = snapshot_row(owner, h, 1);
+                let path = lookup_path(owner, h, 1);
+                tx.send((matches!(row, Err(model::Busy)), path)).unwrap();
+            });
+            let result = rx.recv_timeout(Duration::from_secs(1));
+            done.send(()).unwrap();
+            assert_eq!(result.unwrap(), (true, Err(model::Busy)));
+        });
+    }
+
+    #[test]
+    fn old_row_generation_cannot_resolve_reused_slots() {
+        use qfind_core::segment::{Segment, NONE};
+        let shared = Shared::new(vec![]);
+        let hit = Hit::new(2, 0).unwrap();
+        for name in ["old.txt", "new.txt"] {
+            let mut seg = Segment::new(2);
+            seg.push(name, NONE, 0, 0, 0).unwrap();
+            shared.index.write().unwrap().put(seg);
+        }
+        assert!(snapshot_row(&shared, hit, 1).unwrap().is_none());
+        assert_eq!(lookup_path(&shared, hit, 1), Ok(None));
+        assert_eq!(lookup_path(&shared, hit, 2).unwrap().as_deref(), Some(r"C:\new.txt"));
+    }
+
     #[test]
     fn intersection() {
         use qfind_core::{

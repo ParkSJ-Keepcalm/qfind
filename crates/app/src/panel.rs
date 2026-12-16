@@ -268,7 +268,7 @@ pub unsafe fn command(u: &Ui, id: usize, code: u32) {
             s.start = date(FROM);
             s.end = date(TO)
         }
-        s.save();
+        save_settings(u, &s);
     }
     if id == RESET {
         SetWindowTextW(GetDlgItem(u.hwnd, OMIT as i32), w("").as_ptr());

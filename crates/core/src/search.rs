@@ -68,6 +68,8 @@ impl Index {
     }
 
     /// Slot numbers can refer to unrelated items after replacing a snapshot.
+    pub fn generation(&self, drive: u8) -> u64 { self.generations[drive as usize] }
+
     pub fn generations(&self)->[u64;26]{self.generations}
 
     pub fn take(&mut self, drive: u8) -> Option<Segment> {
@@ -138,6 +140,9 @@ pub fn search(
     let total = parts.iter().flatten().map(Vec::len).sum();
     let mut out = Vec::with_capacity(total);
     for p in parts {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return Err(Cancelled);
+        }
         out.extend(p.ok_or(Cancelled)?);
     }
     Ok(out)
@@ -147,47 +152,93 @@ pub fn search(
 /// Explorer; equal keys fall back to the hit itself so order is stable
 /// between runs.
 pub fn sort(index: &Index, hits: &mut [Hit], by: SortBy, descending: bool) {
-    if by == SortBy::Path {
-        return sort_by_path(index, hits, descending);
-    }
-    let seg = |h: Hit| index.seg(h.drive()).expect("hit on a missing drive");
-    let by_name = |a: Hit, b: Hit| seg(a).folded(a.idx()).cmp(seg(b).folded(b.idx()));
-    let cmp = |a: &Hit, b: &Hit| -> Ordering {
-        let (a, b) = (*a, *b);
-        let (sa, sb) = (seg(a), seg(b));
-        let primary = match by {
-            SortBy::Name => by_name(a, b),
-            SortBy::Size => sa.size(a.idx()).cmp(&sb.size(b.idx())).then_with(|| by_name(a, b)),
-            SortBy::Modified => {
-                sa.mtime(a.idx()).cmp(&sb.mtime(b.idx())).then_with(|| by_name(a, b))
-            }
-            SortBy::Path => unreachable!("handled by sort_by_path"),
-        };
-        let primary = if descending { primary.reverse() } else { primary };
-        dirs_first(index, a, b).then(primary).then(a.cmp(&b))
-    };
-    hits.par_sort_unstable_by(cmp);
+    sort_inner(index, hits, by, descending, || {});
 }
 
-fn dirs_first(index: &Index, a: Hit, b: Hit) -> Ordering {
-    let is_dir = |h: Hit| index.seg(h.drive()).is_some_and(|s| s.is_dir(h.idx()));
-    is_dir(b).cmp(&is_dir(a))
+/// A cancelled sort can leave the slice partially reordered.
+pub fn sort_cancellable(
+    index: &Index, hits: &mut [Hit], by: SortBy, descending: bool, cancel: &AtomicBool,
+) -> Result<(), Cancelled> {
+    during_sort(cancel, |poll| sort_inner(index, hits, by, descending, || poll.check()))
+}
+
+struct StopSort;
+
+#[cold]
+#[inline(never)]
+fn stop_sort() -> ! {
+    std::panic::resume_unwind(Box::new(StopSort))
+}
+
+pub struct SortCancel<'a>(&'a AtomicBool);
+
+impl SortCancel<'_> {
+    #[inline]
+    pub fn check(&self) {
+        if self.0.load(AtomicOrdering::Relaxed) {
+            stop_sort();
+        }
+    }
+}
+
+/// Sort comparators cannot return an error. Unwind without running the panic
+/// hook, and only catch this private sentinel. Rayon joins its tasks first.
+pub fn during_sort(cancel: &AtomicBool, sort: impl FnOnce(&SortCancel<'_>)) -> Result<(), Cancelled> {
+    let poll = SortCancel(cancel);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        poll.check();
+        sort(&poll);
+        poll.check();
+    })) {
+        Ok(()) => Ok(()),
+        Err(e) if e.is::<StopSort>() => Err(Cancelled),
+        Err(e) => std::panic::resume_unwind(e),
+    }
+}
+
+fn sort_inner(index: &Index, hits: &mut [Hit], by: SortBy, descending: bool, poll: impl Fn() + Sync) {
+    if by == SortBy::Path {
+        return sort_by_path(index, hits, descending, poll);
+    }
+    let seg = |h: Hit| index.seg(h.drive()).expect("hit on a missing drive");
+    let cmp = |a: &Hit, b: &Hit| -> Ordering {
+        poll();
+        let (a, b) = (*a, *b);
+        let (sa, sb) = (seg(a), seg(b));
+        let (ia, ib) = (a.idx(), b.idx());
+        sb.is_dir(ib).cmp(&sa.is_dir(ia)).then_with(|| {
+            let by_name = || sa.folded(ia).cmp(sb.folded(ib));
+            let primary = match by {
+                SortBy::Name => by_name(),
+                SortBy::Size => sa.size(ia).cmp(&sb.size(ib)).then_with(by_name),
+                SortBy::Modified => sa.mtime(ia).cmp(&sb.mtime(ib)).then_with(by_name),
+                SortBy::Path => unreachable!("handled by sort_by_path"),
+            };
+            if descending { primary.reverse() } else { primary }
+        }).then(a.cmp(&b))
+    };
+    hits.par_sort_unstable_by(cmp);
 }
 
 /// Path order = containing folder's path, then name. Building a path inside
 /// the comparator costs ~80M allocations for 2M items (measured 2.7 s), so
 /// rank the distinct parent folders once and sort by integer keys.
-fn sort_by_path(index: &Index, hits: &mut [Hit], descending: bool) {
+fn sort_by_path(index: &Index, hits: &mut [Hit], descending: bool, poll: impl Fn() + Sync) {
     let parent_of = |h: Hit| {
         let s = index.seg(h.drive()).expect("hit on a missing drive");
         (h.drive(), s.parent(h.idx()))
     };
-    let mut parents: Vec<(u8, u32)> = hits.iter().map(|&h| parent_of(h)).collect();
-    parents.par_sort_unstable();
-    parents.dedup();
+    let mut parents: Vec<(u8, u32)> = Vec::with_capacity(hits.len());
+    for chunk in hits.chunks(CANCEL_STRIDE as usize) {
+        poll();
+        parents.extend(chunk.iter().map(|&h| parent_of(h)));
+    }
+    parents.par_sort_unstable_by(|a, b| { poll(); a.cmp(b) });
+    parents.dedup_by(|a, b| { poll(); a == b });
     let mut keyed: Vec<(String, (u8, u32))> = parents
         .into_par_iter()
         .map(|(d, p)| {
+            poll();
             let s = index.seg(d).expect("drive");
             let path = if p == NONE {
                 format!("{}:", s.drive_letter().to_ascii_lowercase())
@@ -198,26 +249,32 @@ fn sort_by_path(index: &Index, hits: &mut [Hit], descending: bool) {
             (path, (d, p))
         })
         .collect();
-    keyed.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    keyed.par_sort_unstable_by(|a, b| { poll(); a.0.cmp(&b.0) });
     // Folders spelled the same (two parents with one folded path) share a rank.
     let mut rank: HashMap<(u8, u32), u32> = HashMap::with_capacity(keyed.len());
     let mut r = 0u32;
     for i in 0..keyed.len() {
+        if i % CANCEL_STRIDE as usize == 0 { poll(); }
         if i > 0 && keyed[i].0 != keyed[i - 1].0 {
             r += 1;
         }
         rank.insert(keyed[i].1, r);
     }
-    let mut keys: Vec<(u32, Hit)> = hits.par_iter().map(|&h| (rank[&parent_of(h)], h)).collect();
+    let mut keys: Vec<(u32, Hit)> = hits.par_iter().map(|&h| {
+        poll();
+        (rank[&parent_of(h)], h)
+    }).collect();
     keys.par_sort_unstable_by(|a, b| {
-        let ord = a.0.cmp(&b.0).then_with(|| {
-            let (sa, sb) = (index.seg(a.1.drive()).unwrap(), index.seg(b.1.drive()).unwrap());
-            sa.folded(a.1.idx()).cmp(sb.folded(b.1.idx()))
-        });
-        let ord = if descending { ord.reverse() } else { ord };
-        dirs_first(index, a.1, b.1).then(ord).then(a.1.cmp(&b.1))
+        poll();
+        let (sa, sb) = (index.seg(a.1.drive()).unwrap(), index.seg(b.1.drive()).unwrap());
+        let (ia, ib) = (a.1.idx(), b.1.idx());
+        sb.is_dir(ib).cmp(&sa.is_dir(ia)).then_with(|| {
+            let ord = a.0.cmp(&b.0).then_with(|| sa.folded(ia).cmp(sb.folded(ib)));
+            if descending { ord.reverse() } else { ord }
+        }).then(a.1.cmp(&b.1))
     });
-    for (slot, (_, h)) in hits.iter_mut().zip(keys) {
+    for (i, (slot, (_, h))) in hits.iter_mut().zip(keys).enumerate() {
+        if i % CANCEL_STRIDE as usize == 0 { poll(); }
         *slot = h;
     }
 }
@@ -246,11 +303,43 @@ mod tests {
         idx.put(s);
         let mut hits: Vec<Hit> = [f1, sub, a, z].iter().map(|&i| Hit::new(2, i).unwrap()).collect();
         for desc in [false, true] {
-            sort(&idx, &mut hits, SortBy::Path, desc);
+            let mut expected = hits.clone();
+            sort(&idx, &mut expected, SortBy::Path, desc);
+            assert_eq!(sort_cancellable(&idx, &mut hits, SortBy::Path, desc, &AtomicBool::new(false)), Ok(()));
+            assert_eq!(hits, expected);
             let firsts: Vec<bool> =
                 hits.iter().map(|h| idx.seg(2).unwrap().is_dir(h.idx())).collect();
             assert_eq!(firsts, vec![true, true, true, false], "descending={desc}");
         }
+    }
+
+    #[test]
+    fn cancellation_interrupts_parallel_comparison() {
+        let cancel = AtomicBool::new(false);
+        let mut values = (0..100_000).map(|i: u32| i.wrapping_mul(2654435761)).collect::<Vec<_>>();
+        let start = std::sync::Barrier::new(2);
+        let stop = std::sync::Barrier::new(2);
+        let first = AtomicBool::new(true);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                cancel.store(true, AtomicOrdering::Relaxed);
+                stop.wait();
+            });
+            let sorted = during_sort(&cancel, |poll| values.par_sort_unstable_by(|a, b| {
+                if first.swap(false, AtomicOrdering::Relaxed) {
+                    start.wait();
+                    stop.wait();
+                }
+                poll.check();
+                a.cmp(b)
+            }));
+            assert_eq!(sorted, Err(Cancelled));
+        });
+        let mut expected = (0..100_000).map(|i: u32| i.wrapping_mul(2654435761)).collect::<Vec<_>>();
+        values.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(values, expected);
     }
 
     #[test]

@@ -12,6 +12,7 @@ mod content;
 mod drag;
 mod highlight;
 mod history;
+mod jobs;
 mod opens;
 mod panel;
 mod startup;
@@ -65,6 +66,11 @@ const ID_COPY_PATH: usize = 342;
 const ID_COPY_NAME: usize = 343;
 const ID_PROPERTIES: usize = 344;
 const TIMER_REFRESH: usize = 1;
+const TIMER_RETRY: usize = 3;
+const TIMER_NOTICE: usize = 4;
+const RETRY_PAINT: u8 = 1;
+const RETRY_STATUS: u8 = 2;
+const RETRY_RESULTS: u8 = 4;
 const HOTKEY_SHOW: i32 = 1;
 
 /// The embedded app icon (resource 1, see qfind.rc) at the system's large
@@ -106,7 +112,23 @@ struct Ui {
     filters: Vec<HWND>,
     panel: Vec<panel::Control>,
     body: Cell<bool>,
-    rename: RefCell<Option<(HWND, Hit, String)>>,
+    rename: RefCell<Option<(HWND, Hit, u64, String)>>,
+    file_operation: Cell<bool>,
+    quit_after_operation: Cell<bool>,
+    drag_pending: Cell<bool>,
+    drag_cancelled: Cell<bool>,
+    replies: jobs::Replies,
+    completed: mpsc::Receiver<jobs::Reply>,
+    disk: mpsc::Sender<jobs::Disk>,
+    desktop: mpsc::Sender<jobs::Desktop>,
+    shell: mpsc::SyncSender<jobs::Shell>,
+    open_epoch: Cell<u64>,
+    startup_enabled: Cell<bool>,
+    type_requests: mpsc::SyncSender<Option<String>>,
+    rows: RefCell<Rows>,
+    drive_status: RefCell<Vec<DriveState>>,
+    retry: Cell<u8>,
+    notice: Cell<Option<&'static str>>,
     all: HWND,
     types: RefCell<Types>,
     note: RefCell<Option<String>>,
@@ -124,7 +146,7 @@ struct Ui {
     last_refresh: Cell<Instant>,
     last_typed: Cell<Instant>,
     last_millis: Cell<f64>,
-    rescan: mpsc::Sender<()>,
+    rescan: mpsc::Sender<Option<u8>>,
 }
 
 thread_local! {
@@ -198,20 +220,41 @@ fn main() {
             items: 0,
         });
     }
+    let history = history::History::load(settings.history);
+    let (desktop, desktop_stopped) = jobs::desktop();
+    let disk_thread = std::thread::Builder::new().name("window".into()).spawn(move || {
+        run_window(background, settings, history, states, local, cloud, desktop)
+    }).unwrap().join().unwrap();
+    let _ = disk_thread.join();
+    let _ = desktop_stopped.recv_timeout(Duration::from_millis(250));
+}
+
+fn run_window(
+    background: bool, settings: Settings, history: history::History, states: Vec<DriveState>,
+    local: Vec<u8>, cloud: Vec<u8>, desktop: mpsc::Sender<jobs::Desktop>,
+) -> std::thread::JoinHandle<()> {
     let shared = Arc::new(Shared::new(states.clone()));
-    let searcher = Searcher::start(shared.clone());
+    let opens = jobs::OpenSnapshot::default();
+    let searcher = Searcher::start(shared.clone(), opens.clone());
+    let (replies, completed) = jobs::Replies::new(shared.clone());
+    let (disk, disk_thread) = jobs::disk(replies.clone(), opens);
     shared.cloud_live.store(settings.cloud_live, Ordering::Release);
     let (rescan_tx, rescan_rx) = mpsc::channel();
 
     let ole = unsafe { windows_sys::Win32::System::Ole::OleInitialize(null()) >= 0 };
-    let hwnd = create_window(ole, &states, shared.clone(), searcher, settings.clone(), rescan_tx);
+    let hwnd = create_window(ole, &states, shared.clone(), searcher, settings.clone(), rescan_tx,
+        history, replies, completed, disk.clone(), desktop);
     if hwnd.is_null() {
         if ole {
             unsafe { windows_sys::Win32::System::Ole::OleUninitialize() }
         }
-        return;
+        let _ = disk.send(jobs::Disk::Quit);
+        return disk_thread;
     }
     shared.hwnd.store(hwnd as isize, Ordering::Release);
+    // Jobs and the initial search can finish before the window is published.
+    shared.post(jobs::WM_JOBS);
+    shared.post(WM_RESULTS);
 
     {
         let s = shared.clone();
@@ -234,6 +277,9 @@ fn main() {
         }
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if msg.message == WM_LBUTTONUP {
+                if let Some(u) = ui() { u.drag_cancelled.set(true); }
+            }
             if (msg.message == WM_KEYDOWN || (msg.message == WM_SYSKEYDOWN && msg.lParam & (1 << 29) != 0))
                 && handle_key(&msg)
             {
@@ -252,6 +298,8 @@ fn main() {
             }
         }
     }
+    let _ = disk.send(jobs::Disk::Quit);
+    disk_thread
 }
 
 fn create_window(
@@ -260,7 +308,12 @@ fn create_window(
     shared: Arc<Shared>,
     searcher: Arc<Searcher>,
     settings: Settings,
-    rescan: mpsc::Sender<()>,
+    rescan: mpsc::Sender<Option<u8>>,
+    history: history::History,
+    replies: jobs::Replies,
+    completed: mpsc::Receiver<jobs::Reply>,
+    disk: mpsc::Sender<jobs::Disk>,
+    desktop: mpsc::Sender<jobs::Desktop>,
 ) -> HWND {
     unsafe {
         let inst = GetModuleHandleW(null());
@@ -364,7 +417,23 @@ fn create_window(
             font: Cell::new(null_mut()),
             shared,
             searcher,
-            history: RefCell::new(history::History::load(settings.history)),
+            history: RefCell::new(history),
+            shell: jobs::shell(disk.clone()),
+            open_epoch: Cell::new(0),
+            startup_enabled: Cell::new(false),
+            type_requests: start_types(replies.clone()),
+            replies,
+            completed,
+            disk,
+            desktop,
+            rows: RefCell::default(),
+            drive_status: RefCell::new(drives.to_vec()),
+            retry: Cell::new(0),
+            notice: Cell::new(None),
+            file_operation: Cell::new(false),
+            quit_after_operation: Cell::new(false),
+            drag_pending: Cell::new(false),
+            drag_cancelled: Cell::new(false),
             displayed: RefCell::default(),
             terms: RefCell::default(),
             settings: RefCell::new(settings),
@@ -375,7 +444,7 @@ fn create_window(
             body: Cell::new(false),
             rename: RefCell::default(),
             all,
-            types: RefCell::new(Types::new()),
+            types: RefCell::new(Types::default()),
             note: RefCell::new(None),
             row_font: Cell::new(null_mut()),
             dpi: Cell::new(96),
@@ -397,7 +466,7 @@ fn create_window(
             always_on_top(&u, true)
         }
         update_sort_arrow(&u);
-        add_tray(hwnd);
+        let _ = u.desktop.send(jobs::Desktop::Tray(hwnd as usize, true));
         // Ctrl+Alt+F brings the window up from anywhere.
         u.hotkey_failed.set(RegisterHotKey(hwnd, HOTKEY_SHOW, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'F' as u32) == 0);
         run_search(&u, true);
@@ -465,9 +534,6 @@ fn apply_dpi(u: &Ui) {
             DeleteObject(old_row);
         }
         widths(u);
-        if u.icons_attached.get() {
-            attach_icons(u)
-        }
         if !old.is_null() {
             DeleteObject(old);
         }
@@ -619,7 +685,15 @@ fn on_index_changed(u: &Ui) {
 }
 
 fn on_results(u: &Ui) {
-    let Some(r) = u.searcher.done.lock().unwrap().take() else { return };
+    let result = match u.searcher.done.try_lock() {
+        Ok(mut done) => done.take(),
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().take(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            retry_ui(u, RETRY_RESULTS);
+            return;
+        }
+    };
+    let Some(r) = result else { return };
     if r.id != u.req_id.get() {
         return; // an older request finished just before its cancel
     }
@@ -647,9 +721,6 @@ fn on_results(u: &Ui) {
     u.hits_version.set(r.version);
     u.generations.set(r.generations);
     *u.note.borrow_mut() = r.note;
-    if count > 0 && !u.icons_attached.get() {
-        attach_icons(u)
-    }
     *u.hits.borrow_mut() = r.hits;
     unsafe {
         if fresh {
@@ -700,7 +771,7 @@ fn set_selection(u: &Ui, pos: Option<usize>) {
 fn update_status(u: &Ui) {
     let n = u.hits.borrow().len();
     let mut text = format!("{}개   {:.0}ms", group(n as u64), u.last_millis.get());
-    if let Some(note) = u.note.borrow().as_ref() {
+    if let Some(note) = u.notice.get().or(u.note.borrow().as_deref()) {
         text.push_str("   ");
         text.push_str(note)
     }
@@ -708,8 +779,15 @@ fn update_status(u: &Ui) {
     if u.hotkey_failed.get() {
         states.push_str("Ctrl+Alt+F 등록 실패 (단축키 충돌 확인)   ")
     }
-    let drives = u.shared.drives.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    for d in drives {
+    match u.shared.drives.try_lock() {
+        Ok(drives) => u.drive_status.replace(drives.clone()),
+        Err(std::sync::TryLockError::Poisoned(e)) => u.drive_status.replace(e.into_inner().clone()),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            retry_ui(u, RETRY_STATUS);
+            Vec::new()
+        }
+    };
+    for d in u.drive_status.borrow().iter() {
         states.push_str(&format!("   {}: {}", (b'A' + d.drive) as char, d.status));
         if d.items > 0 && !d.status.contains("읽는 중") {
             states.push_str(&format!(" {}", group(d.items)));
@@ -772,74 +850,95 @@ fn fmt_time(secs: u32) -> String {
     }
 }
 
-/// Text for one cell; empty if the hit no longer exists (segment replaced
-/// since the search ran; a refresh is on its way).
-fn cell_text(u: &Ui, row: usize, col: i32) -> String {
-    if col == 2 {
-        return file_type(u, row).1;
-    }
-    let Some(h) = u.hits.borrow().get(row).copied() else { return String::new() };
-    let index = u.shared.index.read().unwrap_or_else(|e| e.into_inner());
-    let Some(seg) = index.seg(h.drive()) else { return String::new() };
-    let idx = h.idx();
-    if (idx as usize) >= seg.len() || !seg.is_live(idx) {
-        return String::new();
-    }
-    match col {
-        0 => seg.display_name(idx).to_string(),
-        1 => seg.display_parent_path(idx).unwrap_or_default(),
-        3 if !seg.is_dir(idx) => fmt_size(seg.size(idx)),
-        4 => fmt_time(seg.mtime(idx)),
-        _ => String::new(),
+fn retry_ui(u: &Ui, request: u8) {
+    let pending = u.retry.get();
+    u.retry.set(pending | request);
+    if pending == 0 {
+        unsafe { SetTimer(u.hwnd, TIMER_RETRY, 50, None) };
     }
 }
 
+fn notice(u: &Ui, text: &'static str) {
+    u.notice.set(Some(text));
+    update_status(u);
+    unsafe { SetTimer(u.hwnd, TIMER_NOTICE, 3000, None) };
+}
+
+fn index_busy(u: &Ui) {
+    notice(u, "색인을 갱신하는 중입니다. 잠시 후 다시 시도하세요");
+}
+
+fn lookup_path(shared: &Shared, h: Hit, generation: u64) -> Result<Option<String>, model::Busy> {
+    shared.try_index(|index| model::live_segment(index, h, generation)?.display_path(h.idx()))
+}
+
 fn full_path(u: &Ui, h: Hit) -> Option<String> {
-    let index = u.shared.index.read().unwrap_or_else(|e| e.into_inner());
-    let seg = index.seg(h.drive())?;
-    ((h.idx() as usize) < seg.len() && seg.is_live(h.idx())).then(|| seg.display_path(h.idx()))?
+    let generation = u.generations.get()[h.drive() as usize];
+    match lookup_path(&u.shared, h, generation) {
+        Ok(path) => path,
+        Err(model::Busy) => {
+            index_busy(u);
+            None
+        }
+    }
+}
+
+fn launch(u: &Ui, action: jobs::Shell) {
+    if u.shell.try_send(action).is_err() {
+        notice(u, "탐색기가 처리 중입니다. 잠시 후 다시 시도하세요");
+    }
 }
 
 fn open_selected(u: &Ui, folder: bool) {
     let Some(h) = selected_hit(u) else { return };
     let Some(path) = full_path(u, h) else { return };
     history::record(u);
-    unsafe {
-        if folder {
-            let args = w(&format!("/select,\"{path}\""));
-            ShellExecuteW(u.hwnd, w("open").as_ptr(), w("explorer.exe").as_ptr(), args.as_ptr(), null(), SW_SHOWNORMAL);
-        } else {
-            if ShellExecuteW(u.hwnd, w("open").as_ptr(), w(&path).as_ptr(), null(), null(), SW_SHOWNORMAL) as usize > 32
-            {
-                u.searcher.opens.lock().unwrap().record(path);
+    launch(u, jobs::Shell::Open(path, folder, u.open_epoch.get()));
+}
+
+fn show_properties(u: &Ui) {
+    let Some(h) = selected_hit(u) else { return };
+    let Some(path) = full_path(u, h) else { return };
+    launch(u, jobs::Shell::Properties(path));
+}
+
+fn save_settings(u: &Ui, settings: &Settings) {
+    let _ = u.disk.send(jobs::Disk::Settings(settings.clone()));
+}
+
+fn on_jobs(u: &Ui) {
+    while let Ok(reply) = u.completed.try_recv() {
+        match reply {
+            jobs::Reply::OpensChanged => on_index_changed(u),
+            jobs::Reply::OpensCleared(ok) => {
+                if !ok { notice(u, "열기 기록을 지울 수 없습니다."); }
+                run_search(u, false);
             }
+            jobs::Reply::Startup(enabled) => {
+                u.startup_enabled.set(enabled);
+                unsafe { CheckMenuItem(GetSubMenu(GetMenu(u.hwnd), 3), STARTUP as u32,
+                    if enabled { MF_CHECKED } else { MF_UNCHECKED }); }
+            }
+            jobs::Reply::Warning(text) => notice(u, text),
+            jobs::Reply::Renamed => run_search(u, false),
+            jobs::Reply::Deleted(items) => actions::deleted(u, items),
+            jobs::Reply::OperationDone => {
+                u.file_operation.set(false);
+                if u.quit_after_operation.get() {
+                    exit_window(u);
+                    return;
+                }
+            }
+            jobs::Reply::Drag(ids, names) => drag::ready(u, ids, names),
+            jobs::Reply::Type(key, images, icon, text) => type_ready(u, key, images, icon, text),
         }
     }
 }
 
-/// Explorer's Properties dialog for the selected item (Alt+Enter).
-/// The dialog is modeless and owned by the shell, so this returns at once.
-fn show_properties(u: &Ui) {
-    let Some(h) = selected_hit(u) else { return };
-    let Some(path) = full_path(u, h) else { return };
-    let file = w(&path);
-    let verb = w("properties");
-    unsafe {
-        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
-        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-        info.fMask = SEE_MASK_INVOKEIDLIST;
-        info.hwnd = u.hwnd;
-        info.lpVerb = verb.as_ptr();
-        info.lpFile = file.as_ptr();
-        info.nShow = SW_SHOWNORMAL;
-        ShellExecuteExW(&mut info);
-    }
-}
-
-fn copy_text(u: &Ui, text: &str) {
+fn copy_text(hwnd: HWND, text: &str) {
     let data: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
     unsafe {
-        if OpenClipboard(u.hwnd) == 0 {
+        if OpenClipboard(hwnd) == 0 {
             return;
         }
         EmptyClipboard();
@@ -853,6 +952,8 @@ fn copy_text(u: &Ui, text: &str) {
                 if SetClipboardData(13 /* CF_UNICODETEXT */, mem as HANDLE).is_null() {
                     GlobalFree(mem);
                 }
+            } else {
+                GlobalFree(mem);
             }
         }
         CloseClipboard();
@@ -863,7 +964,7 @@ fn copy_selected(u: &Ui, name_only: bool) {
     let Some(h) = selected_hit(u) else { return };
     let Some(path) = full_path(u, h) else { return };
     let text = if name_only { path.rsplit('\\').next().unwrap_or(&path).to_string() } else { path };
-    copy_text(u, &text);
+    let _ = u.desktop.send(jobs::Desktop::Copy(u.hwnd as usize, text));
 }
 
 fn context_menu(u: &Ui) {
@@ -971,7 +1072,13 @@ dm: 대신 datemodified: 또는 date-modified:도 됩니다.
 검색칸 선택 F3 / Ctrl+F / Alt+D · Enter로 목록 이동 · 더블클릭 또는 Enter로 열기
 경로 더블클릭 Ctrl+Enter · 우클릭 → 속성 Alt+Enter / 경로 복사 Ctrl+C 또는 Ctrl+Shift+C
 목록에서 끌어 놓기 · 우클릭 → 이름 바꾸기 F2 / 삭제 Delete (휴지통) · Shift+Delete 영구 삭제
-창 닫기 Esc / Ctrl+W · 어디서나 Ctrl+Alt+F · 도구 → 클라우드 실시간 반영 / 다시 읽기 F5"#;
+창 닫기 Esc / Ctrl+W · 어디서나 Ctrl+Alt+F · 클라우드 변경은 30분마다 반영, 바로 보려면 도구 → 다시 읽기 F5"#;
+
+const LIVE_WARNING: &str = "클라우드 실시간 반영은 기본으로 꺼져 있습니다.\n\n\
+파일이 아주 많은 구글 드라이브 같은 클라우드 드라이브를 계속 감시하면 \
+드라이브 프로그램에 부담이 가서 컴퓨터 전체가 멈출 수 있습니다.\n\n\
+켜지 않아도 클라우드 변경은 30분마다, 또는 도구 → 다시 읽기(F5)로 반영됩니다.\n\n\
+그래도 켜시겠습니까?";
 
 unsafe fn always_on_top(u: &Ui, on: bool) {
     SetWindowPos(
@@ -1001,15 +1108,9 @@ fn on_command(u: &Ui, id: usize, code: u32) {
                 MB_YESNO | MB_ICONQUESTION,
             ) == IDYES
             {
-                if !u.searcher.opens.lock().unwrap().clear() {
-                    MessageBoxW(
-                        u.hwnd,
-                        w("열기 기록을 지울 수 없습니다.").as_ptr(),
-                        w("qfind").as_ptr(),
-                        MB_ICONWARNING,
-                    );
-                }
-                run_search(u, false)
+                let epoch = u.open_epoch.get() + 1;
+                u.open_epoch.set(epoch);
+                let _ = u.disk.send(jobs::Disk::ClearOpens(epoch));
             }
         },
         TOP | FREQUENT => {
@@ -1020,7 +1121,7 @@ fn on_command(u: &Ui, id: usize, code: u32) {
                 s.frequent = !s.frequent
             }
             let top = s.top;
-            s.save();
+            save_settings(u, &s);
             drop(s);
             if id == TOP {
                 unsafe { always_on_top(u, top) }
@@ -1034,16 +1135,7 @@ fn on_command(u: &Ui, id: usize, code: u32) {
         actions::EDITOR if code == EN_KILLFOCUS => actions::finish(u, false),
         600..=670 => unsafe { panel::command(u, id, code) },
         STARTUP => {
-            if !startup::set(!startup::enabled()) {
-                unsafe {
-                    MessageBoxW(
-                        u.hwnd,
-                        w("자동 실행 설정을 변경할 수 없습니다.").as_ptr(),
-                        w("qfind").as_ptr(),
-                        MB_ICONWARNING,
-                    );
-                }
-            }
+            let _ = u.disk.send(jobs::Disk::ToggleStartup);
         }
         HISTORY | HIGHLIGHT => {
             {
@@ -1053,7 +1145,7 @@ fn on_command(u: &Ui, id: usize, code: u32) {
                 } else {
                     s.highlight = !s.highlight
                 }
-                s.save();
+                save_settings(u, &s);
             }
             if id == HISTORY {
                 if u.settings.borrow().history {
@@ -1104,7 +1196,7 @@ fn on_command(u: &Ui, id: usize, code: u32) {
                     }
                     _ => return,
                 }
-                s.save();
+                save_settings(u, &s);
             }
             sync_controls(u);
             match id {
@@ -1133,28 +1225,29 @@ fn on_command(u: &Ui, id: usize, code: u32) {
                 MB_ICONINFORMATION,
             );
         },
-        CONFIG => unsafe {
-            let dir = settings::app_dir();
-            let _ = std::fs::create_dir_all(&dir);
-            ShellExecuteW(
-                u.hwnd,
-                w("open").as_ptr(),
-                w(&dir.to_string_lossy()).as_ptr(),
-                null(),
-                null(),
-                SW_SHOWNORMAL,
-            );
-        },
+        CONFIG => launch(u, jobs::Shell::Config),
         ID_LIVE => {
+            let turning_on = !u.settings.borrow().cloud_live;
+            if turning_on && unsafe {
+                MessageBoxW(
+                    u.hwnd,
+                    w(LIVE_WARNING).as_ptr(),
+                    w("클라우드 실시간 반영").as_ptr(),
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                )
+            } != IDYES
+            {
+                return;
+            }
             let mut s = u.settings.borrow_mut();
             s.cloud_live = !s.cloud_live;
             u.shared.cloud_live.store(s.cloud_live, Ordering::Release);
-            s.save();
+            save_settings(u, &s);
             drop(s);
             sync_controls(u);
         }
         ID_RESCAN => {
-            let _ = u.rescan.send(());
+            let _ = u.rescan.send(None);
         }
         ID_HELP => unsafe {
             MessageBoxW(u.hwnd, w(HELP).as_ptr(), w("qfind 도움말").as_ptr(), MB_OK | MB_ICONINFORMATION);
@@ -1164,10 +1257,17 @@ fn on_command(u: &Ui, id: usize, code: u32) {
         ID_PROPERTIES => show_properties(u),
         ID_COPY_PATH => copy_selected(u, false),
         ID_COPY_NAME => copy_selected(u, true),
-        ID_EXIT => unsafe {
-            DestroyWindow(u.hwnd);
-        },
+        ID_EXIT => exit_window(u),
         _ => {}
+    }
+}
+
+fn exit_window(u: &Ui) {
+    if u.file_operation.get() {
+        u.quit_after_operation.set(true);
+        notice(u, "파일 작업이 끝나면 qfind를 종료합니다");
+    } else {
+        unsafe { DestroyWindow(u.hwnd) };
     }
 }
 
@@ -1183,7 +1283,7 @@ fn on_notify(u: &Ui, lparam: LPARAM) -> LRESULT {
     match hdr.code {
         LVN_GETEMPTYMARKUP => unsafe {
             let empty = &mut *(lparam as *mut NMLVEMPTYMARKUP);
-            let drives = u.shared.drives.lock().unwrap_or_else(|e| e.into_inner());
+            let drives = u.drive_status.borrow();
             let note = u.note.borrow();
             let label = if let Some(message) = note.as_deref() {
                 message
@@ -1274,7 +1374,7 @@ fn handle_key(msg: &MSG) -> bool {
     unsafe {
         let shift = GetKeyState(VK_SHIFT as i32) < 0;
         let alt = GetKeyState(VK_MENU as i32) < 0;
-        if u.rename.borrow().as_ref().is_some_and(|(h, _, _)| *h == msg.hwnd) {
+        if u.rename.borrow().as_ref().is_some_and(|(h, _, _, _)| *h == msg.hwnd) {
             if matches!(key, VK_RETURN | VK_ESCAPE) {
                 actions::finish(&u, key == VK_RETURN);
                 return true;
@@ -1373,7 +1473,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 history::fill(&u, menu)
             }
             if menu == GetSubMenu(bar, 3) {
-                CheckMenuItem(menu, STARTUP as u32, if startup::enabled() { MF_CHECKED } else { MF_UNCHECKED });
+                CheckMenuItem(menu, STARTUP as u32, if u.startup_enabled.get() { MF_CHECKED } else { MF_UNCHECKED });
+                let _ = u.disk.send(jobs::Disk::ReadStartup);
             }
             0
         }
@@ -1432,7 +1533,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             0
         }
+        WM_TIMER if wparam == TIMER_RETRY => {
+            KillTimer(hwnd, TIMER_RETRY);
+            let retry = u.retry.replace(0);
+            if retry & RETRY_STATUS != 0 { update_status(&u); }
+            if retry & RETRY_RESULTS != 0 { on_results(&u); }
+            if retry & RETRY_PAINT != 0 { InvalidateRect(u.list, null(), 0); }
+            0
+        }
+        WM_TIMER if wparam == TIMER_NOTICE => {
+            KillTimer(hwnd, TIMER_NOTICE);
+            u.notice.set(None);
+            update_status(&u);
+            0
+        }
+        jobs::WM_JOBS => {
+            on_jobs(&u);
+            0
+        }
         m if m == WM_INDEX_CHANGED => {
+            InvalidateRect(u.list, null(), 0);
             on_index_changed(&u);
             update_status(&u);
             0
@@ -1466,9 +1586,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     DestroyMenu(m);
                     match cmd {
                         1 => show_window(&u),
-                        2 => {
-                            DestroyWindow(hwnd);
-                        }
+                        2 => exit_window(&u),
                         _ => {}
                     }
                 }
@@ -1484,22 +1602,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             0
         }
-        WM_EXITSIZEMOVE | WM_ENDSESSION => {
+        WM_EXITSIZEMOVE => {
+            remember(&u);
+            save_settings(&u, &u.settings.borrow());
+            0
+        }
+        WM_ENDSESSION => {
+            // Windows may end the process right after this returns, before the
+            // preferences thread runs; the file is tiny and local, so write now.
             remember(&u);
             u.settings.borrow().save();
             0
         }
         WM_CLOSE => {
             remember(&u);
-            u.settings.borrow().save();
+            save_settings(&u, &u.settings.borrow());
             // Closing the window keeps qfind in the tray (index stays warm).
             ShowWindow(hwnd, SW_HIDE);
             0
         }
         WM_DESTROY => {
+            u.shared.hwnd.store(0, Ordering::Release);
             remember(&u);
-            u.settings.borrow().save();
-            remove_tray(hwnd);
+            save_settings(&u, &u.settings.borrow());
+            let _ = u.desktop.send(jobs::Desktop::Tray(hwnd as usize, false));
             UnregisterHotKey(hwnd, HOTKEY_SHOW);
             PostQuitMessage(0);
             0

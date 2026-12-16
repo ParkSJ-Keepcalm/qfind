@@ -1,6 +1,6 @@
 //! Follow the qfind service: load its snapshots, apply its change events.
 
-use crate::model::Shared;
+use crate::model::{Shared, WM_INDEX_CHANGED};
 use qfind_core::proto::{self, kind, Changes, Reload, State, Status, Subscribe};
 use qfind_core::store;
 use qfind_core::volume::{apply_change, FrnTable};
@@ -79,13 +79,18 @@ fn handle(shared: &Shared, held: &mut HashMap<u8, Held>, k: u16, payload: &[u8])
             if vol.seg.drive != r.drive {
                 return false;
             }
-            let old = shared.index.write().unwrap_or_else(|e| e.into_inner()).put(vol.seg);
+            let old = {
+                let mut index = shared.index.write().unwrap_or_else(|e| e.into_inner());
+                let old = index.put(vol.seg);
+                shared.index_changed();
+                old
+            };
             drop(old); // freed here, outside the lock
             // Trust the file's own header over the message: the service may
             // have compacted between sending Reload and our read. A mismatch
             // then shows up as a gap on the next Changes and we resubscribe.
             held.insert(r.drive, Held { generation: h.generation, next_seq: h.event_seq + 1, frns: vol.frns });
-            shared.index_changed();
+            shared.post(WM_INDEX_CHANGED);
             true
         }
         kind::CHANGES => {
@@ -94,15 +99,16 @@ fn handle(shared: &Shared, held: &mut HashMap<u8, Held>, k: u16, payload: &[u8])
             if c.generation != h.generation || c.first_seq != h.next_seq {
                 return false;
             }
-            {
+            for changes in c.changes.chunks(128) {
                 let mut index = shared.index.write().unwrap_or_else(|e| e.into_inner());
                 let Some(seg) = index.seg_mut(c.drive) else { return false };
-                for ch in &c.changes {
+                for ch in changes {
                     let _ = apply_change(seg, &mut h.frns, ch);
                 }
+                shared.index_changed();
             }
             h.next_seq += c.changes.len() as u64;
-            shared.index_changed();
+            shared.post(WM_INDEX_CHANGED);
             true
         }
         _ => true,

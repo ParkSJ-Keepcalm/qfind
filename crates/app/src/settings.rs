@@ -29,6 +29,9 @@ pub struct Settings {
     pub descending: bool,
     pub widths: [i32; 5],
     pub window: [i32; 4],
+    /// Recursive change watch on cloud drives. Off by default since 0.2.1:
+    /// on a 600k-item Google Drive it coincided with a whole-PC freeze.
+    /// Stored as `cloud_live2` so a `cloud_live=true` saved by 0.2.0 is ignored.
     pub cloud_live: bool,
     /// Minutes between full cloud rescans.
     pub cloud_minutes: u32,
@@ -39,7 +42,7 @@ impl Default for Settings {
         Settings {
             chosung: ChosungRule::Anywhere,
             drives_off: 0,
-            cloud_live: true,
+            cloud_live: false,
             cloud_minutes: 30,
             date: 0,
             size: 0,
@@ -93,7 +96,7 @@ impl Settings {
                     }
                 }
                 "drives_off" => s.drives_off = v.parse().unwrap_or(0),
-                "cloud_live" => s.cloud_live = v.parse().unwrap_or(true),
+                "cloud_live2" => s.cloud_live = v.parse().unwrap_or(false),
                 "cloud_minutes" => s.cloud_minutes = v.parse().unwrap_or(30).clamp(1, 24 * 60),
                 "date" => s.date = v.parse().unwrap_or(s.date),
                 "size" => s.size = v.parse().unwrap_or(s.size),
@@ -149,7 +152,7 @@ impl Settings {
             self.drives_off, self.cloud_minutes
         );
         use std::fmt::Write;
-        let _ = writeln!(text, "cloud_live={}", self.cloud_live);
+        let _ = writeln!(text, "cloud_live2={}", self.cloud_live);
         let _ = writeln!(text, "date={}", self.date);
         let _ = writeln!(text, "size={}", self.size);
         let _ = writeln!(text, "start={}", self.start);
@@ -191,8 +194,11 @@ fn numbers<const N: usize>(v: &str) -> Option<[i32; N]> {
 fn settings_round_trip() {
     let mut s = Settings::parse("unknown=미래 설정\nchosung=C\ncloud_minutes=15\nfont=999\nwidths=1,2");
     assert_eq!(s.cloud_minutes, 15);
-    assert!(s.cloud_live);
-    s.cloud_live = false;
+    assert!(!s.cloud_live);
+    // A value saved by 0.2.0 must not switch the watch back on.
+    assert!(!Settings::parse("cloud_live=true").cloud_live);
+    assert!(Settings::parse("cloud_live2=true").cloud_live);
+    s.cloud_live = true;
     assert_eq!(s.font, 2);
     assert_eq!(s.widths, Settings::default().widths);
     s.window = [-1200, 10, -200, 750];

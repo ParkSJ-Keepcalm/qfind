@@ -10,11 +10,15 @@ fn candidates(
     hits: &[Hit],
     alternatives: &[(usize, Query)],
     groups: usize,
-) -> (Vec<Candidate>, Vec<Hit>, usize) {
+    cancel: &AtomicBool,
+) -> Result<(Vec<Candidate>, Vec<Hit>, usize), search::Cancelled> {
     let mut ready = vec![];
     let mut count = 0;
     let mut out = Vec::new();
-    for &h in hits {
+    for (i, &h) in hits.iter().enumerate() {
+        if i % 256 == 0 && cancel.load(Ordering::Relaxed) {
+            return Err(search::Cancelled);
+        }
         let Some(seg) = index.seg(h.drive()) else { continue };
         let idx = h.idx();
         let mut satisfied = vec![];
@@ -42,12 +46,12 @@ fn candidates(
         let Some(path) = seg.display_path(idx) else { continue };
         out.push(Candidate { hit: h, satisfied, path, size: seg.size(idx), mtime: seg.mtime(idx) });
     }
-    (out, ready, count)
+    Ok((out, ready, count))
 }
 use qfind_core::query::{Query, SearchOptions};
 use qfind_core::search::{self, Hit, SortBy};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
 #[derive(Clone)]
@@ -78,50 +82,51 @@ pub struct Results {
 }
 
 pub struct Searcher {
-    pub opens: std::sync::LazyLock<Mutex<crate::opens::Opens>>,
-    pending: Mutex<Option<Request>>,
-    wake: Condvar,
+    pending: mpsc::Sender<Request>,
+    latest: AtomicU64,
     cancel: AtomicBool,
     pub done: Mutex<Option<Results>>,
 }
 
 impl Searcher {
-    pub fn start(shared: Arc<Shared>) -> Arc<Searcher> {
+    pub fn start(shared: Arc<Shared>, opens: crate::jobs::OpenSnapshot) -> Arc<Searcher> {
+        let (pending, requests) = mpsc::channel();
         let s = Arc::new(Searcher {
-            opens: std::sync::LazyLock::new(|| Mutex::new(crate::opens::Opens::load())),
-            pending: Mutex::new(None),
-            wake: Condvar::new(),
+            pending,
+            latest: AtomicU64::new(0),
             cancel: AtomicBool::new(false),
             done: Mutex::new(None),
         });
         let me = s.clone();
-        std::thread::Builder::new().name("search".into()).spawn(move || me.run(&shared)).unwrap();
+        std::thread::Builder::new().name("search".into())
+            .spawn(move || me.run(&shared, requests, opens)).unwrap();
         s
     }
 
     /// Replace any waiting request and abandon the running one.
     pub fn submit(&self, r: Request) {
-        // Set the flag while holding the lock: the thread clears it under the
-        // same lock when it takes a request, so a cancel can never land on
-        // the request that was just taken (that one is the newest).
-        let mut p = self.pending.lock().unwrap();
-        *p = Some(r);
-        self.cancel.store(true, Ordering::Relaxed);
-        drop(p);
-        self.wake.notify_one();
+        self.latest.store(r.id, Ordering::SeqCst);
+        self.cancel.store(true, Ordering::SeqCst);
+        let _ = self.pending.send(r);
     }
 
-    fn run(&self, shared: &Shared) {
+    fn publish(&self, shared: &Shared, results: Results) {
+        let old = self.done.lock().unwrap().replace(results);
+        drop(old);
+        shared.post(WM_RESULTS);
+    }
+
+    fn run(&self, shared: &Shared, requests: mpsc::Receiver<Request>, opens: crate::jobs::OpenSnapshot) {
         let mut content = ContentSearch::new();
-        loop {
-            let req = {
-                let mut p = self.pending.lock().unwrap();
-                while p.is_none() {
-                    p = self.wake.wait(p).unwrap();
-                }
-                self.cancel.store(false, Ordering::Relaxed);
-                p.take().unwrap()
-            };
+        while let Ok(mut req) = requests.recv() {
+            while let Ok(newer) = requests.try_recv() {
+                req = newer;
+                if req.id == self.latest.load(Ordering::Acquire) { break; }
+            }
+            self.cancel.store(false, Ordering::SeqCst);
+            if req.id != self.latest.load(Ordering::SeqCst) {
+                continue;
+            }
             let t = Instant::now();
             let (rest, needles) =
                 if req.body { qfind_core::query::body_words(&req.text, true) } else { content::split_query(&req.text) };
@@ -144,13 +149,16 @@ impl Searcher {
                 let Ok(extra) = search::search(&index, &folders, req.mask, &self.cancel) else { continue };
                 hits.extend(extra);
             }
-            if req.sort == 2 {
-                // Like core sorts, keep folders first in either direction.
-                if req.descending {
-                    hits.sort_unstable_by_key(|&h| extension(&index, h).map(std::cmp::Reverse));
-                } else {
-                    hits.sort_unstable_by_key(|&h| extension(&index, h));
-                }
+            let sorted = if req.sort == 2 {
+                search::during_sort(&self.cancel, |poll| {
+                    hits.sort_unstable_by(|&a, &b| {
+                        poll.check();
+                        match (extension(&index, a), extension(&index, b)) {
+                            (Some(a), Some(b)) if req.descending => b.cmp(a),
+                            (a, b) => a.cmp(&b),
+                        }
+                    });
+                })
             } else {
                 let by = match req.sort {
                     1 => SortBy::Path,
@@ -158,8 +166,9 @@ impl Searcher {
                     4 => SortBy::Modified,
                     _ => SortBy::Name,
                 };
-                search::sort(&index, &mut hits, by, req.descending);
-            }
+                search::sort_cancellable(&index, &mut hits, by, req.descending, &self.cancel)
+            };
+            if sorted.is_err() { continue; }
             let mut note = None;
             if !needles.is_empty() {
                 let alternatives = needles
@@ -168,7 +177,8 @@ impl Searcher {
                     .filter(|(_, g)| !g.names.is_empty())
                     .map(|(i, g)| (i, Query::with_modes(&g.names, req.opts, req.paths, req.exact)))
                     .collect::<Vec<_>>();
-                let (cands, ready, count) = candidates(&index, &hits, &alternatives, needles.len());
+                let Ok((cands, ready, count)) = candidates(&index, &hits, &alternatives, needles.len(), &self.cancel)
+                    else { continue };
                 drop(index);
                 if count > content::MAX_CANDIDATES {
                     hits = ready;
@@ -179,7 +189,7 @@ impl Searcher {
                 } else {
                     // Tell the user something is happening: this can take seconds.
                     let n = cands.len();
-                    *self.done.lock().unwrap() = Some(Results {
+                    self.publish(shared, Results {
                         id: req.id,
                         hits: Vec::new(),
                         version,
@@ -187,7 +197,6 @@ impl Searcher {
                         millis: 0.0,
                         note: Some(format!("문서 {n}개 안을 찾는 중…")),
                     });
-                    shared.post(WM_RESULTS);
                     let Some(o) = content.filter(cands, &needles, &self.cancel) else { continue };
                     if ready.is_empty() {
                         hits = o.hits
@@ -211,15 +220,16 @@ impl Searcher {
                 continue;
             }
             if req.frequent && req.sort == 0 && !req.descending && hits.len() > 1 {
-                let opens = self.opens.lock().unwrap();
+                let opens = opens.lock().unwrap().clone();
                 let index = shared.index.read().unwrap_or_else(|e| e.into_inner());
-                if version == shared.version.load(Ordering::Acquire) {
-                    opens.rank(&index, &mut hits)
+                if version == shared.version.load(Ordering::Acquire)
+                    && search::during_sort(&self.cancel, |poll| opens.rank(&index, &mut hits, || poll.check())).is_err()
+                {
+                    continue;
                 }
             }
             let millis = t.elapsed().as_secs_f64() * 1000.0;
-            *self.done.lock().unwrap() = Some(Results { id: req.id, hits, version, generations, millis, note });
-            shared.post(WM_RESULTS);
+            self.publish(shared, Results { id: req.id, hits, version, generations, millis, note });
         }
     }
 }
@@ -261,7 +271,7 @@ fn names_can_satisfy_body_alternatives() {
     index.put(s);
     let (rest, groups) = content::split_query("ㅂㄱㅅ | content:평가");
     assert!(rest.is_empty());
-    let (pending, ready, count) = candidates(&index, &hits, &[(0, Query::parse(&groups[0].names))], groups.len());
+    let (pending, ready, count) = candidates(&index, &hits, &[(0, Query::parse(&groups[0].names))], groups.len(), &AtomicBool::new(false)).unwrap();
     assert_eq!(count, 1);
     assert_eq!(pending[0].hit, hits[1]);
     assert_eq!(ready, [hits[0]]);
