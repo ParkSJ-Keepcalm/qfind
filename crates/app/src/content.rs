@@ -75,6 +75,12 @@ impl ContentSearch {
         ContentSearch { worker: None, job: crate::cloud::kill_on_close_job(), cache: HashMap::new(), cache_bytes: 0 }
     }
 
+    pub fn release(&mut self) {
+        self.worker = None;
+        self.cache = HashMap::new();
+        self.cache_bytes = 0;
+    }
+
     fn spawn(&mut self) -> Option<&mut Worker> {
         if self.worker.is_none() {
             let exe = std::env::current_exe().ok()?.parent()?.join("qfind-content-worker.exe");

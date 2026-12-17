@@ -14,6 +14,16 @@ try {
     if ($LASTEXITCODE) { throw 'Setup build failed' }
 
     New-Item -ItemType Directory -Force dist | Out-Null
+    $symbols = "dist/symbols-$version"
+    New-Item -ItemType Directory -Force $symbols | Out-Null
+    foreach ($exe in Get-ChildItem -LiteralPath $release -File -Filter '*.exe') {
+        $pdb = Join-Path $release ($exe.BaseName.Replace('-', '_') + '.pdb')
+        if (Test-Path -LiteralPath $pdb) {
+            Copy-Item -LiteralPath $pdb -Destination $symbols -Force
+        } elseif ($exe.BaseName -eq 'qfind' -or $exe.BaseName -like 'qfind-*') {
+            throw "Missing symbols for $($exe.Name)"
+        }
+    }
     Copy-Item (Join-Path $release 'qfind-setup.exe') "dist/qfind-setup-$version.exe" -Force
     $files = @('install.ps1', 'uninstall.ps1', 'README.md', 'LICENSE')
     foreach ($name in 'qfind', 'qfind-svc', 'qfind-scan-worker', 'qfind-watch-worker', 'qfind-content-worker') {

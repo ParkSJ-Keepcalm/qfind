@@ -128,6 +128,7 @@ pub fn build_menu(drives: &[DriveState]) -> HMENU {
         add(tools, CONFIG, "설정 폴더 열기");
         let help = sub(bar, "도움말(&H)");
         add(help, ID_HELP, "검색 문법");
+        add(help, ID_HANG_FOLDER, "멈춤 기록 폴더 열기");
         add(help, ABOUT, "qfind 정보");
         bar
     }
@@ -365,7 +366,7 @@ pub fn start_types(replies: jobs::Replies) -> mpsc::SyncSender<Option<String>> {
 pub fn type_ready(u: &Ui, key: Option<String>, images: usize, icon: i32, text: String) {
     {
         let mut types = u.types.borrow_mut();
-        types.pending.remove(&key);
+        if !types.pending.remove(&key) { return; }
         if types.values.len() == TYPE_LIMIT {
             let old = types.values.keys().next().unwrap().clone();
             types.values.remove(&old);

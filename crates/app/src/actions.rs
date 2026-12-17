@@ -90,6 +90,7 @@ pub fn begin(u: &Ui) {
         if edit.is_null() {
             return;
         }
+        watch_edit(edit);
         SendMessageW(edit, WM_SETFONT, u.font.get() as usize, 1);
         SendMessageW(
             edit,
@@ -128,7 +129,7 @@ pub fn finish(u: &Ui, accept: bool) {
         || name.chars().any(char::is_control)
     {
         unsafe {
-            MessageBoxW(u.hwnd, w("올바른 파일 이름을 입력하세요.").as_ptr(), w("qfind").as_ptr(), MB_ICONWARNING);
+            message_box(u.hwnd, w("올바른 파일 이름을 입력하세요.").as_ptr(), w("qfind").as_ptr(), MB_ICONWARNING);
         }
         return;
     }

@@ -120,6 +120,7 @@ pub unsafe fn create(
     place(child("BUTTON", OPS[0], 0, SIZE_OP), 21, 0, 2, "size:1mb..10mb / size:>1mb / size:<1mb");
     for (id, x, hint) in [(AMOUNT, 2, "첫 값"), (RANGE_END, 6, "끝 값")] {
         let edit = child("EDIT", "", WS_BORDER | ES_NUMBER as u32 | ES_AUTOHSCROLL as u32, id);
+        watch_edit(edit);
         SendMessageW(edit, EM_SETCUEBANNER, 1, w(hint).as_ptr() as isize);
         place(edit, 21, x, 3, "size:1mb..10mb");
     }
@@ -201,7 +202,7 @@ pub unsafe fn command(u: &Ui, id: usize, code: u32) {
         }
         let mut rect: RECT = std::mem::zeroed();
         GetWindowRect(control(id), &mut rect);
-        let choice = TrackPopupMenu(menu, TPM_RETURNCMD, rect.left, rect.bottom, 0, u.hwnd, null());
+        let choice = popup_menu(menu, TPM_RETURNCMD, rect.left, rect.bottom, u.hwnd);
         DestroyMenu(menu);
         if choice > 0 {
             SetWindowTextW(control(id), w(choices[choice as usize - 1]).as_ptr());

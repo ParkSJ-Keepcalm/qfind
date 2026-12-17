@@ -10,6 +10,7 @@ mod actions;
 mod cloud;
 mod content;
 mod drag;
+mod hang;
 mod highlight;
 mod history;
 mod hits;
@@ -19,6 +20,7 @@ mod panel;
 mod preview;
 mod preview_file;
 mod preview_image;
+mod results_list;
 mod startup;
 mod view;
 mod watch;
@@ -64,6 +66,7 @@ const ID_LIVE: usize = 311;
 const ID_RESCAN: usize = 310;
 const ID_EXIT: usize = 320;
 const ID_HELP: usize = 330;
+const ID_HANG_FOLDER: usize = 331;
 const ID_OPEN: usize = 340;
 const ID_OPEN_FOLDER: usize = 341;
 const ID_COPY_PATH: usize = 342;
@@ -72,6 +75,10 @@ const ID_PROPERTIES: usize = 344;
 const TIMER_REFRESH: usize = 1;
 const TIMER_RETRY: usize = 3;
 const TIMER_NOTICE: usize = 4;
+const TIMER_HIDDEN: usize = 6;
+const HIDDEN_IDLE: Duration = Duration::from_secs(10);
+// Claude's tests showed unexplained memory behavior; revisit after 0.2.3.
+const RELEASE_HIDDEN_RESULTS: bool = false;
 const RETRY_PAINT: u8 = 1;
 const RETRY_STATUS: u8 = 2;
 const RETRY_RESULTS: u8 = 4;
@@ -111,6 +118,8 @@ struct Ui {
     searcher: Arc<Searcher>,
     settings: RefCell<Settings>,
     hits: RefCell<hits::Hits>,
+    hidden_since: Cell<Option<Instant>>,
+    results_state: Cell<ResultsState>,
     /// Id of the newest request; results with another id are dropped.
     req_id: Cell<u64>,
     filters: Vec<HWND>,
@@ -123,6 +132,7 @@ struct Ui {
     quit_after_operation: Cell<bool>,
     drag_pending: Cell<bool>,
     drag_cancelled: Cell<bool>,
+    drag_worker: std::cell::OnceCell<Option<drag::Worker>>,
     replies: jobs::Replies,
     completed: mpsc::Receiver<jobs::Reply>,
     disk: mpsc::Sender<jobs::Disk>,
@@ -155,6 +165,13 @@ struct Ui {
     rescan: mpsc::Sender<Option<u8>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResultsState {
+    Retained,
+    Released,
+    Restoring,
+}
+
 thread_local! {
     static UI: RefCell<Option<Rc<Ui>>> = const { RefCell::new(None) };
 }
@@ -166,6 +183,17 @@ fn ui() -> Option<Rc<Ui>> {
 fn main() {
     // Setup runs this short-lived process with the desktop user's token.
     if let Some(arg) = std::env::args().nth(1) {
+        if arg == hang::DUMP_ARG {
+            let mut args = std::env::args_os().skip(2);
+            let pid = args.next().and_then(|s| s.to_str()?.parse().ok());
+            let path = args.next().map(std::path::PathBuf::from);
+            let result = pid.zip(path).filter(|(_, path)| {
+                path.parent() == hang::directory().as_deref()
+                    && path.extension().is_some_and(|ext| ext == "partial")
+            })
+                .ok_or(ERROR_INVALID_PARAMETER).and_then(|(pid, path)| hang::dump_child(pid, &path));
+            std::process::exit(result.err().unwrap_or(0) as i32);
+        }
         if matches!(arg.as_str(), "--enable-autostart" | "--disable-autostart" | "--cleanup-user") {
             if !startup::set(arg == "--enable-autostart") {
                 std::process::exit(1);
@@ -227,9 +255,14 @@ fn main() {
         });
     }
     let history = history::History::load(settings.history);
+    let diagnostics = hang::directory().zip(std::env::current_exe().ok());
+    hang::register_wct_com();
     let (desktop, desktop_stopped) = jobs::desktop();
     let disk_thread = std::thread::Builder::new().name("window".into()).spawn(move || {
-        run_window(background, settings, history, states, local, cloud, desktop)
+        let startup = hang::enter(hang::Area::Startup);
+        let _probe = hang::Probe::install();
+        let _watchdog = diagnostics.and_then(|(dir, exe)| hang::start(dir, exe).ok());
+        run_window(background, settings, history, states, local, cloud, desktop, startup)
     }).unwrap().join().unwrap();
     let _ = disk_thread.join();
     let _ = desktop_stopped.recv_timeout(Duration::from_millis(250));
@@ -237,7 +270,7 @@ fn main() {
 
 fn run_window(
     background: bool, settings: Settings, history: history::History, states: Vec<DriveState>,
-    local: Vec<u8>, cloud: Vec<u8>, desktop: mpsc::Sender<jobs::Desktop>,
+    local: Vec<u8>, cloud: Vec<u8>, desktop: mpsc::Sender<jobs::Desktop>, startup: hang::Mark,
 ) -> std::thread::JoinHandle<()> {
     let shared = Arc::new(Shared::new(states.clone()));
     let opens = jobs::OpenSnapshot::default();
@@ -247,7 +280,10 @@ fn run_window(
     shared.cloud_live.store(settings.cloud_live, Ordering::Release);
     let (rescan_tx, rescan_rx) = mpsc::channel();
 
-    let ole = unsafe { windows_sys::Win32::System::Ole::OleInitialize(null()) >= 0 };
+    let ole = unsafe {
+        let _mark = hang::enter(hang::Area::Ole);
+        windows_sys::Win32::System::Ole::OleInitialize(null()) >= 0
+    };
     let local_mask = local.iter().fold(0, |mask, &drive| mask | 1 << drive);
     let hwnd = create_window(ole, &states, shared.clone(), searcher, settings.clone(), local_mask, rescan_tx,
         history, replies, completed, disk.clone(), desktop);
@@ -277,14 +313,21 @@ fn run_window(
     }
 
     unsafe {
-        ShowWindow(hwnd, if background { SW_HIDE } else { SW_SHOW });
+        {
+            let _mark = hang::enter(hang::Area::Show);
+            ShowWindow(hwnd, if background { SW_HIDE } else { SW_SHOW });
+        }
         if let Some(u) = ui() {
+            if background { arm_hidden(&u); }
             SetFocus(u.edit);
             history::arm(&u);
             preview::changed(&u, false);
         }
+        drop(startup);
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if hang::acknowledge(msg.message) { continue; }
+            let _mark = hang::message(msg.message, Some(hang::Area::Window));
             if msg.message == WM_LBUTTONUP {
                 if let Some(u) = ui() { u.drag_cancelled.set(true); }
             }
@@ -298,6 +341,7 @@ fn run_window(
         }
         if let Some(u) = ui() {
             if ole {
+                let _mark = hang::enter(hang::Area::Ole);
                 windows_sys::Win32::System::Ole::OleUninitialize();
             }
             DeleteObject(u.font.get());
@@ -331,6 +375,9 @@ fn create_window(
             dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_DATE_CLASSES,
         };
         InitCommonControlsEx(&icc);
+        if !results_list::register(inst) {
+            return null_mut();
+        }
         let class = w(CLASS);
         let wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
@@ -362,6 +409,7 @@ fn create_window(
         if hwnd.is_null() {
             return hwnd;
         }
+        hang::attach(hwnd);
         let child = |class: &str, text: &str, style: u32, id: usize| {
             CreateWindowExW(
                 0,
@@ -379,22 +427,16 @@ fn create_window(
             )
         };
         let edit = child("EDIT", "", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32, ID_EDIT);
+        watch_edit(edit);
         let preview_toggle = child("BUTTON", "미리보기", (BS_CHECKBOX | BS_PUSHLIKE) as u32, preview::TOGGLE);
         let cue = w("파일·폴더 이름 또는 초성 검색 (예: 가정통신문, ㄱㅈㅌㅅ)");
         SendMessageW(edit, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
-        let list = child(
-            "SysListView32",
-            "",
-            WS_TABSTOP | LVS_SHAREIMAGELISTS | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS,
-            ID_LIST,
-        );
-        SetWindowTheme(list, w("Explorer").as_ptr(), null());
-        SendMessageW(
-            list,
-            LVM_SETEXTENDEDLISTVIEWSTYLE,
-            0,
-            (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP) as isize,
-        );
+        let list = results_list::create(hwnd, inst);
+        if list.is_null() {
+            hang::attach(null_mut());
+            DestroyWindow(hwnd);
+            return null_mut();
+        }
         let status = child("msctls_statusbar32", "", SBARS_SIZEGRIP, ID_STATUS);
         let mut chips = Vec::new();
         for d in drives {
@@ -444,10 +486,13 @@ fn create_window(
             quit_after_operation: Cell::new(false),
             drag_pending: Cell::new(false),
             drag_cancelled: Cell::new(false),
+            drag_worker: std::cell::OnceCell::new(),
             displayed: RefCell::default(),
             terms: RefCell::default(),
             settings: RefCell::new(settings),
             hits: RefCell::default(),
+            hidden_since: Cell::new(None),
+            results_state: Cell::new(ResultsState::Retained),
             req_id: Cell::new(0),
             filters,
             panel,
@@ -480,7 +525,10 @@ fn create_window(
         update_sort_arrow(&u);
         let _ = u.desktop.send(jobs::Desktop::Tray(hwnd as usize, true));
         // Ctrl+Alt+F brings the window up from anywhere.
-        u.hotkey_failed.set(RegisterHotKey(hwnd, HOTKEY_SHOW, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'F' as u32) == 0);
+        {
+            let _mark = hang::enter(hang::Area::Hotkey);
+            u.hotkey_failed.set(RegisterHotKey(hwnd, HOTKEY_SHOW, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'F' as u32) == 0);
+        }
         run_search(&u, true);
         hwnd
     }
@@ -508,6 +556,7 @@ fn font_px(u: &Ui) -> i32 {
     [12, 13, 15][u.settings.borrow().font]
 }
 fn apply_dpi(u: &Ui) {
+    let _mark = hang::enter(hang::Area::Dpi);
     unsafe {
         u.dpi.set(GetDpiForWindow(u.hwnd) as i32);
         let old = u.font.get();
@@ -634,6 +683,7 @@ fn control_text(edit: HWND) -> String {
 /// the scroll position when results come); otherwise a refresh after the
 /// index changed (keep position and selection).
 fn run_search(u: &Ui, new_query: bool) {
+    if u.results_state.get() == ResultsState::Released { return; }
     let id = u.req_id.get() + if new_query { 1_000_000 } else { 1 };
     u.req_id.set(id);
     if new_query {
@@ -697,7 +747,7 @@ fn defer_for_selection(u: &Ui) -> bool {
     false
 }
 fn on_index_changed(u: &Ui) {
-    if u.rename.borrow().is_some() {
+    if u.results_state.get() != ResultsState::Retained || u.rename.borrow().is_some() {
         return;
     }
     if defer_for_selection(u) {
@@ -730,10 +780,15 @@ fn on_results(u: &Ui) {
         }
     };
     let Some(r) = result else { return };
-    if r.id != u.req_id.get() {
+    if r.id != u.req_id.get() || u.results_state.get() == ResultsState::Released {
         return; // an older request finished just before its cancel
     }
     if u.rename.borrow().is_some() {
+        return;
+    }
+    if r.progress {
+        *u.note.borrow_mut() = r.note;
+        update_status(u);
         return;
     }
     if defer_for_selection(u) {
@@ -776,8 +831,11 @@ fn on_results(u: &Ui) {
     u.preview.updating_list.set(false);
     preview::changed(u, true);
     update_status(u);
-    if fresh {
+    if fresh && u.results_state.get() != ResultsState::Restoring {
         history::results(u)
+    }
+    if u.results_state.replace(ResultsState::Retained) == ResultsState::Restoring {
+        show_window(u);
     }
     // Index changed while we searched: go again (refresh_delay paces it).
     if u.shared.version.load(Ordering::Acquire) != r.version {
@@ -971,7 +1029,7 @@ fn on_jobs(u: &Ui) {
                     return;
                 }
             }
-            jobs::Reply::Drag(ids, names) => drag::ready(u, ids, names),
+            jobs::Reply::Drag(data) => drag::ready(u, data),
             jobs::Reply::Type(key, images, icon, text) => type_ready(u, key, images, icon, text),
             jobs::Reply::Preview(id, result) => preview::ready(u, id, result),
         }
@@ -1027,7 +1085,7 @@ fn context_menu(u: &Ui) {
         AppendMenuW(m, MF_STRING, ID_PROPERTIES, w("속성\tAlt+Enter").as_ptr());
         let mut pt: POINT = std::mem::zeroed();
         GetCursorPos(&mut pt);
-        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, u.hwnd, null());
+        let cmd = popup_menu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, u.hwnd);
         DestroyMenu(m);
         if cmd != 0 {
             on_command(u, cmd as usize, 0);
@@ -1055,7 +1113,58 @@ fn update_sort_arrow(u: &Ui) {
     }
 }
 
+fn arm_hidden(u: &Ui) {
+    if RELEASE_HIDDEN_RESULTS && u.results_state.get() == ResultsState::Retained && u.hidden_since.get().is_none() {
+        u.hidden_since.set(Some(Instant::now()));
+        unsafe { SetTimer(u.hwnd, TIMER_HIDDEN, HIDDEN_IDLE.as_millis() as u32, None); }
+    }
+}
+
+fn disarm_hidden(u: &Ui) {
+    u.hidden_since.set(None);
+    unsafe { KillTimer(u.hwnd, TIMER_HIDDEN); }
+}
+
+fn release_hidden(u: &Ui) {
+    let Some(since) = u.hidden_since.get() else { return };
+    if since.elapsed() < HIDDEN_IDLE { return; }
+    disarm_hidden(u);
+    unsafe {
+        if IsWindowVisible(u.hwnd) != 0 && IsIconic(u.hwnd) == 0 { return; }
+        KillTimer(u.hwnd, TIMER_REFRESH);
+    }
+    u.results_state.set(ResultsState::Released);
+    let id = u.req_id.get() + 1;
+    u.req_id.set(id);
+    u.searcher.release(id);
+    actions::finish(u, false);
+    preview::pause(u);
+    u.hits.take();
+    u.rows.take();
+    u.types.take();
+    u.note.take();
+    u.terms.take();
+    u.displayed.take();
+    unsafe {
+        SendMessageW(u.list, LVM_SETITEMCOUNT, 0, 0);
+        if u.icons_attached.replace(false) {
+            SendMessageW(u.list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, 0);
+        }
+    }
+}
+
 fn show_window(u: &Ui) {
+    let _mark = hang::enter(hang::Area::Show);
+    disarm_hidden(u);
+    match u.results_state.get() {
+        ResultsState::Released => {
+            u.results_state.set(ResultsState::Restoring);
+            run_search(u, true);
+            return;
+        }
+        ResultsState::Restoring => return,
+        ResultsState::Retained => {}
+    }
     unsafe {
         ShowWindow(u.hwnd, SW_SHOW);
         if IsIconic(u.hwnd) != 0 {
@@ -1117,7 +1226,8 @@ dm: 대신 datemodified: 또는 date-modified:도 됩니다.
 검색칸 선택 F3 / Ctrl+F / Alt+D · Enter로 목록 이동 · 더블클릭 또는 Enter로 열기
 경로 더블클릭 Ctrl+Enter · 우클릭 → 속성 Alt+Enter / 경로 복사 Ctrl+C 또는 Ctrl+Shift+C
 목록에서 끌어 놓기 · 우클릭 → 이름 바꾸기 F2 / 삭제 Delete (휴지통) · Shift+Delete 영구 삭제
-창 닫기 Esc / Ctrl+W · 어디서나 Ctrl+Alt+F · 클라우드 변경은 30분마다 반영, 바로 보려면 도구 → 다시 읽기 F5"#;
+창 닫기 Esc / Ctrl+W · 어디서나 Ctrl+Alt+F · 클라우드 변경은 30분마다 반영, 바로 보려면 도구 → 다시 읽기 F5
+멈춤 기록은 도움말 → 멈춤 기록 폴더 열기에서 볼 수 있습니다."#;
 
 const LIVE_WARNING: &str = "클라우드 실시간 반영은 기본으로 꺼져 있습니다.\n\n\
 파일이 아주 많은 구글 드라이브 같은 클라우드 드라이브를 계속 감시하면 \
@@ -1146,7 +1256,7 @@ fn on_command(u: &Ui, id: usize, code: u32) {
         RECENT..=549 => history::choose(u, id),
         ERASE => unsafe {
             history::clear(u);
-            if MessageBoxW(
+            if message_box(
                 u.hwnd,
                 w("자주 연 파일 기록도 지울까요?").as_ptr(),
                 w("검색 기록 지우기").as_ptr(),
@@ -1273,7 +1383,7 @@ fn on_command(u: &Ui, id: usize, code: u32) {
             SendMessageW(u.hwnd, WM_CLOSE, 0, 0);
         },
         ABOUT => unsafe {
-            MessageBoxW(
+            message_box(
                 u.hwnd,
                 w(concat!("qfind ", env!("CARGO_PKG_VERSION"), "\n파일·폴더 검색")).as_ptr(),
                 w("qfind 정보").as_ptr(),
@@ -1281,10 +1391,11 @@ fn on_command(u: &Ui, id: usize, code: u32) {
             );
         },
         CONFIG => launch(u, jobs::Shell::Config),
+        ID_HANG_FOLDER => launch(u, jobs::Shell::HangFolder),
         ID_LIVE => {
             let turning_on = !u.settings.borrow().cloud_live;
             if turning_on && unsafe {
-                MessageBoxW(
+                message_box(
                     u.hwnd,
                     w(LIVE_WARNING).as_ptr(),
                     w("클라우드 실시간 반영").as_ptr(),
@@ -1305,7 +1416,7 @@ fn on_command(u: &Ui, id: usize, code: u32) {
             let _ = u.rescan.send(None);
         }
         ID_HELP => unsafe {
-            MessageBoxW(u.hwnd, w(HELP).as_ptr(), w("qfind 도움말").as_ptr(), MB_OK | MB_ICONINFORMATION);
+            message_box(u.hwnd, w(HELP).as_ptr(), w("qfind 도움말").as_ptr(), MB_OK | MB_ICONINFORMATION);
         },
         ID_OPEN => open_selected(u, false),
         ID_OPEN_FOLDER => open_selected(u, true),
@@ -1529,6 +1640,18 @@ fn handle_key(msg: &MSG) -> bool {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if hang::acknowledge(msg) { return 0; }
+    let area = match msg {
+        WM_GETOBJECT => Some(hang::Area::Accessibility),
+        WM_INITMENUPOPUP => Some(hang::Area::Menu),
+        WM_DPICHANGED => Some(hang::Area::Dpi),
+        WM_TRAY => Some(hang::Area::Tray),
+        WM_HOTKEY => Some(hang::Area::Hotkey),
+        WM_SHOWWINDOW | WM_CLOSE => Some(hang::Area::Show),
+        WM_QUERYENDSESSION => Some(hang::Area::Shutdown),
+        _ => None,
+    };
+    let _mark = hang::message(msg, area);
     let Some(u) = ui() else { return DefWindowProcW(hwnd, msg, wparam, lparam) };
     match msg {
         WM_INITMENUPOPUP => {
@@ -1551,18 +1674,53 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             preview::tick(&u);
             0
         }
+        WM_TIMER if wparam == TIMER_HIDDEN => {
+            release_hidden(&u);
+            0
+        }
         WM_SHOWWINDOW => {
             if wparam == 0 {
                 history::cancel(&u);
                 preview::pause(&u);
+                arm_hidden(&u);
+            } else if IsIconic(hwnd) == 0 {
+                disarm_hidden(&u);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_WINDOWPOSCHANGING if u.results_state.get() != ResultsState::Retained => {
+            let pos = &mut *(lparam as *mut WINDOWPOS);
+            if pos.flags & SWP_SHOWWINDOW != 0 {
+                pos.flags &= !SWP_SHOWWINDOW;
+                show_window(&u);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_WINDOWPOSCHANGED => {
+            let pos = &*(lparam as *const WINDOWPOS);
+            if pos.flags & SWP_HIDEWINDOW != 0 && IsWindowVisible(hwnd) == 0 {
+                history::cancel(&u);
+                preview::pause(&u);
+                arm_hidden(&u);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_QUERYOPEN if u.results_state.get() != ResultsState::Retained => {
+            show_window(&u);
+            0
+        }
+        WM_SYSCOMMAND if wparam & 0xfff0 == SC_RESTORE as usize
+            && u.results_state.get() != ResultsState::Retained => {
+            show_window(&u);
+            0
         }
         WM_SIZE => {
             if wparam == SIZE_MINIMIZED as usize {
                 history::cancel(&u);
                 preview::pause(&u);
+                arm_hidden(&u);
             } else {
+                if IsWindowVisible(hwnd) != 0 { disarm_hidden(&u); }
                 history::arm(&u)
             }
             layout(&u);
@@ -1655,7 +1813,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let mut pt: POINT = std::mem::zeroed();
                     GetCursorPos(&mut pt);
                     SetForegroundWindow(hwnd);
-                    let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
+                    let cmd = popup_menu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, hwnd);
                     DestroyMenu(m);
                     match cmd {
                         1 => show_window(&u),
@@ -1680,12 +1838,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             save_settings(&u, &u.settings.borrow());
             0
         }
-        WM_ENDSESSION => {
-            // Windows may end the process right after this returns, before the
-            // preferences thread runs; the file is tiny and local, so write now.
+        WM_QUERYENDSESSION => {
+            // Queue this before WM_ENDSESSION, after which logoff may terminate us.
             remember(&u);
-            u.settings.borrow().save();
-            0
+            save_settings(&u, &u.settings.borrow());
+            1
         }
         WM_CLOSE => {
             remember(&u);
@@ -1695,6 +1852,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             0
         }
         WM_DESTROY => {
+            hang::attach(null_mut());
             u.shared.hwnd.store(0, Ordering::Release);
             preview::pause(&u);
             remember(&u);
@@ -1706,4 +1864,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+unsafe fn popup_menu(menu: HMENU, flags: u32, x: i32, y: i32, hwnd: HWND) -> BOOL {
+    let _mark = hang::enter(hang::Area::Menu);
+    TrackPopupMenu(menu, flags, x, y, 0, hwnd, null())
+}
+
+unsafe fn message_box(hwnd: HWND, text: *const u16, title: *const u16, flags: u32) -> i32 {
+    let _mark = hang::enter(hang::Area::Dialog);
+    MessageBoxW(hwnd, text, title, flags)
+}
+
+unsafe fn watch_edit(hwnd: HWND) {
+    SetWindowSubclass(hwnd, Some(edit_proc), 1, 0);
+}
+
+unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+    let area = if msg == WM_GETOBJECT { hang::Area::Accessibility } else { hang::Area::Edit };
+    let _mark = hang::message(msg, Some(area));
+    if msg == WM_NCDESTROY { RemoveWindowSubclass(hwnd, Some(edit_proc), 1); }
+    DefSubclassProc(hwnd, msg, wp, lp)
 }

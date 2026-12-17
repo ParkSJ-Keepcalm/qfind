@@ -432,7 +432,7 @@ dependencies = [
 
 [[package]]
 name = "qfind-app"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "encoding_rs",
  "qfind-core",
@@ -443,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "qfind-content"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "cfb",
  "encoding_rs",
@@ -456,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "qfind-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "chrono",
  "memchr",
@@ -466,14 +466,14 @@ dependencies = [
 
 [[package]]
 name = "qfind-ipc"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "qfind-scan"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "qfind-core",
  "windows-sys 0.59.0",
@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "qfind-service"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "qfind-core",
  "qfind-ipc",
@@ -492,14 +492,14 @@ dependencies = [
 
 [[package]]
 name = "qfind-setup"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "qfind-tools"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "qfind-core",
  "qfind-ipc",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "qfind-win"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "qfind-core",
  "windows-sys 0.59.0",

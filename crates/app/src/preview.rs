@@ -453,6 +453,8 @@ unsafe fn scroll(u: &Ui, hwnd: HWND, code: i32, wheel: i32) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let area = (msg == WM_GETOBJECT).then_some(hang::Area::Accessibility);
+    let _mark = hang::message(msg, area);
     let Some(u) = ui() else {
         return DefWindowProcW(hwnd, msg, wp, lp);
     };

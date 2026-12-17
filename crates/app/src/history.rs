@@ -170,7 +170,7 @@ pub unsafe fn popup(u: &Ui) {
     fill(u, m);
     let mut r = std::mem::zeroed();
     GetWindowRect(u.edit, &mut r);
-    let cmd = TrackPopupMenu(m, TPM_RETURNCMD, r.left, r.bottom, 0, u.hwnd, null());
+    let cmd = popup_menu(m, TPM_RETURNCMD, r.left, r.bottom, u.hwnd);
     DestroyMenu(m);
     if cmd != 0 {
         on_command(u, cmd as usize, 0)

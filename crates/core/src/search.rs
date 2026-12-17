@@ -228,6 +228,7 @@ pub fn during_sort(cancel: &AtomicBool, sort: impl FnOnce(&SortCancel<'_>)) -> R
 }
 
 fn sort_inner(index: &Index, hits: &mut [Hit], by: SortBy, descending: bool, poll: impl Fn() + Sync) {
+    if hits.len() < 2 { return; }
     fn name(a: &Segment, i: u32, b: &Segment, j: u32) -> Ordering {
         a.folded(i).cmp(b.folded(j))
     }
@@ -246,13 +247,48 @@ fn sort_inner(index: &Index, hits: &mut [Hit], by: SortBy, descending: bool, pol
 fn sort_by(index: &Index, hits: &mut [Hit], descending: bool, poll: impl Fn() + Sync,
     primary: impl Fn(&Segment, u32, &Segment, u32) -> Ordering + Sync,
 ) {
-    let seg = |h: Hit| index.seg(h.drive()).expect("hit on a missing drive");
+    let drive = hits[0].drive();
+    let single = hits.chunks(CANCEL_STRIDE as usize).all(|chunk| {
+        poll();
+        chunk.iter().all(|h| h.drive() == drive)
+    });
+    if single {
+        let seg = index.seg(drive).expect("hit on a missing drive");
+        let dir = seg.is_dir(hits[0].idx());
+        let same_kind = hits.chunks(CANCEL_STRIDE as usize).all(|chunk| {
+            poll();
+            chunk.iter().all(|h| seg.is_dir(h.idx()) == dir)
+        });
+        sort_hits(hits, descending, poll, |_| seg, !same_kind, primary);
+    } else {
+        // Keep the 0.2.2 comparator here: routing multi-drive results through
+        // sort_hits measured 10-15% slower on a real C:+G:+W: index.
+        let seg = |h: Hit| index.seg(h.drive()).expect("hit on a missing drive");
+        let cmp = |a: &Hit, b: &Hit| -> Ordering {
+            poll();
+            let (a, b) = (*a, *b);
+            let (sa, sb) = (seg(a), seg(b));
+            let (ia, ib) = (a.idx(), b.idx());
+            sb.is_dir(ib).cmp(&sa.is_dir(ia)).then_with(|| {
+                let primary = primary(sa, ia, sb, ib);
+                if descending { primary.reverse() } else { primary }
+            }).then(a.cmp(&b))
+        };
+        hits.par_sort_unstable_by(cmp);
+    }
+}
+
+fn sort_hits<'a>(hits: &mut [Hit], descending: bool, poll: impl Fn() + Sync,
+    seg: impl Fn(Hit) -> &'a Segment + Sync, mixed_kinds: bool,
+    primary: impl Fn(&Segment, u32, &Segment, u32) -> Ordering + Sync,
+) {
     let cmp = |a: &Hit, b: &Hit| -> Ordering {
         poll();
         let (a, b) = (*a, *b);
         let (sa, sb) = (seg(a), seg(b));
         let (ia, ib) = (a.idx(), b.idx());
-        sb.is_dir(ib).cmp(&sa.is_dir(ia)).then_with(|| {
+        let kind = if mixed_kinds { sb.is_dir(ib).cmp(&sa.is_dir(ia)) } else { Ordering::Equal };
+        kind.then_with(|| {
             let primary = primary(sa, ia, sb, ib);
             if descending { primary.reverse() } else { primary }
         }).then(a.cmp(&b))
@@ -325,6 +361,12 @@ fn sort_by_path(index: &Index, hits: &mut [Hit], descending: bool, poll: impl Fn
         rank.insert(keyed[i].1, r);
     }
     drop((keyed, paths));
+    let groups = r as usize + 1;
+    let min_hits_per_group = if index.segments().nth(1).is_none() { 4 } else { 16 };
+    if hits.len() / groups >= min_hits_per_group {
+        bucket_paths(index, hits, rank, groups, descending, poll);
+        return;
+    }
     let pack_kind = r < 1 << 31;
     let mut keys: Vec<(u32, Hit)> = hits.par_iter().map(|&h| {
         poll();
@@ -359,6 +401,109 @@ fn sort_by_path(index: &Index, hits: &mut [Hit], descending: bool, poll: impl Fn
     }
 }
 
+fn bucket_paths(
+    index: &Index, hits: &mut [Hit], rank: HashMap<(u8, u32), u32>, groups: usize,
+    descending: bool, poll: impl Fn() + Sync,
+) {
+    // Use direct lookup when parent IDs cover a small span. Other volumes
+    // retain the sparse ranks without allocating a table per item.
+    let mut spans = [(u32::MAX, 0); 26];
+    let mut roots = [0; 26];
+    for (&(d, p), &r) in &rank {
+        if p == NONE { roots[d as usize] = r; }
+        else {
+            let (lo, hi) = &mut spans[d as usize];
+            *lo = (*lo).min(p);
+            *hi = (*hi).max(p);
+        }
+    }
+    let span = |(lo, hi): (u32, u32)| hi.checked_sub(lo).map_or(0, |n| n as usize + 1);
+    let dense = (spans.iter().copied().map(span).sum::<usize>() <= rank.len() * 4).then(|| {
+        let mut tables: [Vec<u32>; 26] = std::array::from_fn(|d| vec![0; span(spans[d])]);
+        for (&(d, p), &r) in &rank {
+            if p != NONE { tables[d as usize][(p - spans[d as usize].0) as usize] = r; }
+        }
+        tables
+    });
+    let drive = hits[0].drive();
+    let single = rank.keys().all(|&(d, _)| d == drive).then(|| index.seg(drive).unwrap());
+    let order = |r: u32, dir| {
+        let r = r as usize;
+        let r = if descending { groups - 1 - r } else { r };
+        r + if dir { 0 } else { groups }
+    };
+    let (mut ordered, ends) = if let (Some(seg), Some(tables)) = (single, &dense) {
+        let d = drive as usize;
+        let ranks = &tables[d];
+        let (base, root) = (spans[d].0, roots[d]);
+        distribute_paths(hits, groups * 2, &poll, |h| {
+            let p = seg.parent(h.idx());
+            let r = if p == NONE { root } else { ranks[(p - base) as usize] };
+            order(r, seg.is_dir(h.idx()))
+        })
+    } else {
+        distribute_paths(hits, groups * 2, &poll, |h| {
+            let d = h.drive() as usize;
+            let seg = index.seg(h.drive()).unwrap();
+            let p = seg.parent(h.idx());
+            let r = if let Some(tables) = &dense {
+                if p == NONE { roots[d] } else { tables[d][(p - spans[d].0) as usize] }
+            } else { rank[&(h.drive(), p)] };
+            order(r, seg.is_dir(h.idx()))
+        })
+    };
+    drop((rank, dense));
+    let mut rest = ordered.as_mut_slice();
+    let mut start = 0;
+    let mut buckets = Vec::with_capacity(groups);
+    for end in ends {
+        let (slice, tail) = rest.split_at_mut(end - start);
+        if slice.len() > 1 { buckets.push(slice); }
+        rest = tail;
+        start = end;
+    }
+    if let Some(seg) = single {
+        buckets.into_par_iter().for_each(|slice| sort_path_bucket(slice, |_| seg, descending, &poll));
+    } else {
+        buckets.into_par_iter().for_each(|slice| sort_path_bucket(slice, |h| index.seg(h.drive()).unwrap(), descending, &poll));
+    }
+    for (dst, src) in hits.chunks_mut(CANCEL_STRIDE as usize).zip(ordered.chunks(CANCEL_STRIDE as usize)) {
+        poll();
+        dst.copy_from_slice(src);
+    }
+}
+
+fn sort_path_bucket<'a>(hits: &mut [Hit], seg: impl Fn(Hit) -> &'a Segment + Sync, descending: bool, poll: impl Fn() + Sync) {
+    hits.par_sort_unstable_by(|a, b| {
+        poll();
+        let (sa, sb) = (seg(*a), seg(*b));
+        let ord = sa.folded(a.idx()).cmp(sb.folded(b.idx()));
+        (if descending { ord.reverse() } else { ord }).then(a.cmp(b))
+    });
+}
+
+fn distribute_paths(hits: &[Hit], groups: usize, poll: impl Fn(), bucket: impl Fn(Hit) -> usize) -> (Vec<Hit>, Vec<usize>) {
+    let mut ends = vec![0; groups];
+    for chunk in hits.chunks(CANCEL_STRIDE as usize) {
+        poll();
+        for &h in chunk { ends[bucket(h)] += 1; }
+    }
+    let mut start = 0;
+    for count in &mut ends {
+        start = std::mem::replace(count, start) + start;
+    }
+    let mut ordered = vec![Hit(0); hits.len()];
+    for chunk in hits.chunks(CANCEL_STRIDE as usize) {
+        poll();
+        for &h in chunk {
+            let end = &mut ends[bucket(h)];
+            ordered[*end] = h;
+            *end += 1;
+        }
+    }
+    (ordered, ends)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,6 +515,21 @@ mod tests {
         assert!(Hit::new(0, MAX_ITEMS as u32).is_none());
         let h = Hit::new(25, MAX_ITEMS as u32 - 1).unwrap();
         assert_eq!((h.drive(), h.idx()), (25, MAX_ITEMS as u32 - 1));
+    }
+
+    #[test]
+    fn sorting_zero_or_one_hit_needs_no_comparisons() {
+        let mut s = Segment::new(2);
+        let hit = Hit::new(2, s.push("a", NONE, 0, 0, 0).unwrap()).unwrap();
+        let mut index = Index::default();
+        index.put(s);
+        let cancel = AtomicBool::new(false);
+        for by in [SortBy::Name, SortBy::Path, SortBy::Size, SortBy::Modified] {
+            assert_eq!(sort_cancellable(&index, &mut [], by, false, &cancel), Ok(()));
+            let mut hits = [hit];
+            assert_eq!(sort_cancellable(&index, &mut hits, by, false, &cancel), Ok(()));
+            assert_eq!(hits, [hit]);
+        }
     }
 
     #[test]
@@ -390,6 +550,36 @@ mod tests {
             let firsts: Vec<bool> =
                 hits.iter().map(|h| idx.seg(2).unwrap().is_dir(h.idx())).collect();
             assert_eq!(firsts, vec![true, true, true, false], "descending={desc}");
+        }
+    }
+
+    #[test]
+    fn path_buckets_keep_path_name_and_hit_order() {
+        let mut index = Index::default();
+        for drive in [2, 4] {
+            let mut s = Segment::new(drive);
+            for path in ["Z", "a", "A"] {
+                let p = s.push(path, NONE, flag::DIR, 0, 0).unwrap();
+                for i in (0..40).rev() {
+                    s.push(&format!("{}.txt", i % 7), p, 0, 0, 0).unwrap();
+                }
+            }
+            index.put(s);
+        }
+        let hits = search(&index, &Query::parse(""), u32::MAX, &AtomicBool::new(false)).unwrap();
+        for desc in [false, true] {
+            let mut expected = hits.clone();
+            expected.sort_unstable_by_key(|h| {
+                let s = index.seg(h.drive()).unwrap();
+                let name = s.folded(h.idx()).to_vec();
+                let parent = s.display_parent_path(h.idx()).unwrap().to_ascii_lowercase();
+                let key = (parent, name);
+                (!s.is_dir(h.idx()), if desc { None } else { Some(key.clone()) },
+                    desc.then_some(std::cmp::Reverse(key)), *h)
+            });
+            let mut actual = hits.clone();
+            sort(&index, &mut actual, SortBy::Path, desc);
+            assert_eq!(actual, expected);
         }
     }
 

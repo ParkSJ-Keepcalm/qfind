@@ -80,10 +80,16 @@ pub struct Results {
     pub millis: f64,
     /// Shown in the status bar (content search summary or advice).
     pub note: Option<String>,
+    pub progress: bool,
+}
+
+enum Work {
+    Search(Request),
+    Release,
 }
 
 pub struct Searcher {
-    pending: mpsc::Sender<Request>,
+    pending: mpsc::Sender<Work>,
     latest: AtomicU64,
     cancel: AtomicBool,
     pub done: Mutex<Option<Results>>,
@@ -108,26 +114,47 @@ impl Searcher {
     pub fn submit(&self, r: Request) {
         self.latest.store(r.id, Ordering::SeqCst);
         self.cancel.store(true, Ordering::SeqCst);
-        let _ = self.pending.send(r);
+        let _ = self.pending.send(Work::Search(r));
+    }
+
+    pub fn release(&self, id: u64) {
+        self.latest.store(id, Ordering::SeqCst);
+        self.cancel.store(true, Ordering::SeqCst);
+        let _ = self.pending.send(Work::Release);
     }
 
     fn publish(&self, shared: &Shared, results: Results) {
-        let old = self.done.lock().unwrap().replace(results);
+        let mut done = self.done.lock().unwrap();
+        if results.id != self.latest.load(Ordering::Acquire) { return; }
+        let old = done.replace(results);
+        drop(done);
         drop(old);
         shared.post(WM_RESULTS);
     }
 
-    fn run(&self, shared: &Shared, requests: mpsc::Receiver<Request>, opens: crate::jobs::OpenSnapshot) {
+    fn run(&self, shared: &Shared, requests: mpsc::Receiver<Work>, opens: crate::jobs::OpenSnapshot) {
         let mut content = ContentSearch::new();
-        while let Ok(mut req) = requests.recv() {
-            while let Ok(newer) = requests.try_recv() {
-                req = newer;
-                if req.id == self.latest.load(Ordering::Acquire) { break; }
+        while let Ok(first) = requests.recv() {
+            let mut req = None;
+            for work in std::iter::once(first).chain(requests.try_iter()) {
+                match work {
+                    Work::Search(r) => req = Some(r),
+                    Work::Release => {
+                        req = None;
+                        let old = self.done.lock().unwrap().take();
+                        drop(old);
+                        content.release();
+                    }
+                }
+                if req.as_ref().is_some_and(|r| r.id == self.latest.load(Ordering::Acquire)) { break; }
             }
+            let Some(req) = req else { continue };
             self.cancel.store(false, Ordering::SeqCst);
             if req.id != self.latest.load(Ordering::SeqCst) {
                 continue;
             }
+            let old = self.done.lock().unwrap().take();
+            drop(old);
             let t = Instant::now();
             let (rest, needles) =
                 if req.body { qfind_core::query::body_words(&req.text, true) } else { content::split_query(&req.text) };
@@ -196,6 +223,7 @@ impl Searcher {
                         version,
                         generations,
                         millis: 0.0,
+                        progress: true,
                         note: Some(format!("문서 {n}개 안을 찾는 중…")),
                     });
                     let Some(o) = content.filter(cands, &needles, &self.cancel) else { continue };
@@ -232,7 +260,7 @@ impl Searcher {
             let hits = Hits::new(hits);
             if self.cancel.load(Ordering::Relaxed) { continue; }
             let millis = t.elapsed().as_secs_f64() * 1000.0;
-            self.publish(shared, Results { id: req.id, hits, version, generations, millis, note });
+            self.publish(shared, Results { id: req.id, hits, version, generations, millis, note, progress: false });
         }
     }
 }

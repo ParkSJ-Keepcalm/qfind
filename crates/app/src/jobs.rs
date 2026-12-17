@@ -13,7 +13,7 @@ pub enum Reply {
     Renamed,
     Deleted(Vec<(Hit, u64)>),
     OperationDone,
-    Drag(Vec<drag::Pidl>, Vec<u16>),
+    Drag(Option<drag::Marshaled>),
     Type(Option<String>, usize, i32, String),
     Preview(u64, Result<preview_file::Body, &'static str>),
 }
@@ -110,6 +110,7 @@ pub enum Shell {
     Open(String, bool, u64),
     Properties(String),
     Config,
+    HangFolder,
 }
 
 pub fn shell(disk: mpsc::Sender<Disk>) -> mpsc::SyncSender<Shell> {
@@ -132,6 +133,13 @@ pub fn shell(disk: mpsc::Sender<Disk>) -> mpsc::SyncSender<Shell> {
                     let dir = settings::app_dir();
                     let _ = std::fs::create_dir_all(&dir);
                     execute("open", &dir.to_string_lossy(), None, 0);
+                }
+                Shell::HangFolder => {
+                    if let Some(dir) = hang::directory() {
+                        if std::fs::create_dir_all(&dir).is_ok() {
+                            execute("open", &dir.to_string_lossy(), None, 0);
+                        }
+                    }
                 }
             }
         }
