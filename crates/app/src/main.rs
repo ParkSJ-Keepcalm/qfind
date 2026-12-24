@@ -10,6 +10,7 @@ mod actions;
 mod cloud;
 mod content;
 mod drag;
+mod explorer_tabs;
 mod hang;
 mod highlight;
 mod history;
@@ -63,6 +64,7 @@ const ID_RULE_A: usize = 300;
 const ID_RULE_B: usize = 301;
 const ID_RULE_C: usize = 302;
 const ID_LIVE: usize = 311;
+const ID_EXPLORER_TABS: usize = 312;
 const ID_RESCAN: usize = 310;
 const ID_EXIT: usize = 320;
 const ID_HELP: usize = 330;
@@ -969,13 +971,21 @@ fn index_busy(u: &Ui) {
 }
 
 fn lookup_path(shared: &Shared, h: Hit, generation: u64) -> Result<Option<String>, model::Busy> {
-    shared.try_index(|index| model::live_segment(index, h, generation)?.display_path(h.idx()))
+    Ok(lookup_item(shared, h, generation)?.map(|(path, _)| path))
 }
 
-fn full_path(u: &Ui, h: Hit) -> Option<String> {
+fn lookup_item(shared: &Shared, h: Hit, generation: u64) -> Result<Option<(String, bool)>, model::Busy> {
+    shared.try_index(|index| {
+        let segment = model::live_segment(index, h, generation)?;
+        Some((segment.display_path(h.idx())?, segment.is_dir(h.idx())))
+    })
+}
+
+fn selected_item(u: &Ui) -> Option<(String, bool)> {
+    let h = selected_hit(u)?;
     let generation = u.generations.get()[h.drive() as usize];
-    match lookup_path(&u.shared, h, generation) {
-        Ok(path) => path,
+    match lookup_item(&u.shared, h, generation) {
+        Ok(item) => item,
         Err(model::Busy) => {
             index_busy(u);
             None
@@ -989,16 +999,25 @@ fn launch(u: &Ui, action: jobs::Shell) {
     }
 }
 
-fn open_selected(u: &Ui, folder: bool) {
-    let Some(h) = selected_hit(u) else { return };
-    let Some(path) = full_path(u, h) else { return };
+fn open_job(u: &Ui, location: bool) -> Option<jobs::Shell> {
+    let (path, is_dir) = selected_item(u)?;
+    let tabs = (location || is_dir) && u.settings.borrow().explorer_tabs;
+    let target = if location {
+        jobs::OpenTarget::Location(path)
+    } else {
+        jobs::OpenTarget::Item(path, u.open_epoch.get())
+    };
+    Some(jobs::Shell::Open { target, tabs })
+}
+
+fn open_selected(u: &Ui, location: bool) {
+    let Some(job) = open_job(u, location) else { return };
     history::record(u);
-    launch(u, jobs::Shell::Open(path, folder, u.open_epoch.get()));
+    launch(u, job);
 }
 
 fn show_properties(u: &Ui) {
-    let Some(h) = selected_hit(u) else { return };
-    let Some(path) = full_path(u, h) else { return };
+    let Some((path, _)) = selected_item(u) else { return };
     launch(u, jobs::Shell::Properties(path));
 }
 
@@ -1062,8 +1081,7 @@ fn copy_text(hwnd: HWND, text: &str) {
 }
 
 fn copy_selected(u: &Ui, name_only: bool) {
-    let Some(h) = selected_hit(u) else { return };
-    let Some(path) = full_path(u, h) else { return };
+    let Some((path, _)) = selected_item(u) else { return };
     let text = if name_only { path.rsplit('\\').next().unwrap_or(&path).to_string() } else { path };
     let _ = u.desktop.send(jobs::Desktop::Copy(u.hwnd as usize, text));
 }
@@ -1408,6 +1426,13 @@ fn on_command(u: &Ui, id: usize, code: u32) {
             let mut s = u.settings.borrow_mut();
             s.cloud_live = !s.cloud_live;
             u.shared.cloud_live.store(s.cloud_live, Ordering::Release);
+            save_settings(u, &s);
+            drop(s);
+            sync_controls(u);
+        }
+        ID_EXPLORER_TABS => {
+            let mut s = u.settings.borrow_mut();
+            s.explorer_tabs = !s.explorer_tabs;
             save_settings(u, &s);
             drop(s);
             sync_controls(u);

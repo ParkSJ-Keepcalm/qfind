@@ -124,6 +124,7 @@ pub fn build_menu(drives: &[DriveState]) -> HMENU {
         let tools = sub(bar, "도구(&T)");
         add(tools, ID_RESCAN, "클라우드 드라이브 지금 다시 읽기\tF5");
         add(tools, ID_LIVE, "클라우드 실시간 반영");
+        add(tools, ID_EXPLORER_TABS, "폴더는 탐색기 탭으로 열기");
         add(tools, STARTUP, "윈도우 시작 시 자동 실행");
         add(tools, CONFIG, "설정 폴더 열기");
         let help = sub(bar, "도움말(&H)");
@@ -167,7 +168,9 @@ pub fn sync_controls(u: &Ui) {
         check(view, TOP, s.top);
         check(search, FREQUENT, s.frequent);
         check(search, HISTORY, s.history);
-        check(GetSubMenu(bar, 3), ID_LIVE, s.cloud_live);
+        let tools = GetSubMenu(bar, 3);
+        check(tools, ID_LIVE, s.cloud_live);
+        check(tools, ID_EXPLORER_TABS, s.explorer_tabs);
         check(view, PANEL, s.panel);
         sync_preview(u, s.preview);
         for i in 1..5 {

@@ -106,8 +106,41 @@ pub fn shell_thread(name: &str, run: impl FnOnce() + Send + 'static) {
     }).unwrap();
 }
 
+#[derive(Clone)]
+pub enum OpenTarget {
+    Item(String, u64),
+    Location(String),
+}
+
+impl OpenTarget {
+    fn try_tab(&self, deadline: Instant) -> bool {
+        match self {
+            Self::Item(folder, _) => explorer_tabs::open(folder, None, deadline),
+            Self::Location(path) => std::path::Path::new(path)
+                .parent()
+                .and_then(|folder| folder.to_str())
+                .is_some_and(|folder| explorer_tabs::open(folder, Some(path), deadline)),
+        }
+    }
+
+    // Only the STA that owns completion may launch the fallback or record the open.
+    fn finish(self, opened_in_tab: bool, disk: &mpsc::Sender<Disk>) {
+        match self {
+            Self::Item(path, epoch) => {
+                if opened_in_tab || execute("open", &path, None, 0) {
+                    let _ = disk.send(Disk::RecordOpen(path, epoch));
+                }
+            }
+            Self::Location(path) if !opened_in_tab => {
+                execute("open", "explorer.exe", Some(&format!("/select,\"{path}\"")), 0);
+            }
+            Self::Location(_) => {}
+        }
+    }
+}
+
 pub enum Shell {
-    Open(String, bool, u64),
+    Open { target: OpenTarget, tabs: bool },
     Properties(String),
     Config,
     HangFolder,
@@ -115,16 +148,25 @@ pub enum Shell {
 
 pub fn shell(disk: mpsc::Sender<Disk>) -> mpsc::SyncSender<Shell> {
     let (tx, rx) = mpsc::sync_channel(8);
-    shell_thread("shell launch", move || {
-        while let Ok(job) = rx.recv() {
+    let queue = Arc::new(ShellQueue { rx: Mutex::new(rx), disk, tab_attempt: Mutex::new(()) });
+    shell_thread("shell launch", move || queue.run());
+    tx
+}
+
+struct ShellQueue {
+    rx: Mutex<mpsc::Receiver<Shell>>,
+    disk: mpsc::Sender<Disk>,
+    tab_attempt: Mutex<()>,
+}
+
+impl ShellQueue {
+    fn run(self: Arc<Self>) {
+        loop {
+            let Ok(job) = self.rx.lock().unwrap().recv() else { return };
             match job {
-                Shell::Open(path, true, _) => {
-                    execute("open", "explorer.exe", Some(&format!("/select,\"{path}\"")), 0);
-                }
-                Shell::Open(path, false, epoch) => {
-                    if execute("open", &path, None, 0) {
-                        let _ = disk.send(Disk::RecordOpen(path, epoch));
-                    }
+                Shell::Open { target, tabs: false } => target.finish(false, &self.disk),
+                Shell::Open { target, tabs: true } => {
+                    if !self.open_folder(target) { return; }
                 }
                 Shell::Properties(path) => {
                     execute("properties", &path, None, SEE_MASK_INVOKEIDLIST);
@@ -143,8 +185,40 @@ pub fn shell(disk: mpsc::Sender<Disk>) -> mpsc::SyncSender<Shell> {
                 }
             }
         }
-    });
-    tx
+    }
+
+    // A synchronous shell extension or COM call can outlive its polling deadline.
+    // Only the winner of the rendezvous owns the fallback and the next job.
+    fn open_folder(self: &Arc<Self>, target: OpenTarget) -> bool {
+        let Ok(_attempt) = self.tab_attempt.try_lock() else {
+            // One STA is still stuck. Keep subsequent requests on the legacy path.
+            target.finish(false, &self.disk);
+            return true;
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (done, timer) = mpsc::sync_channel(0);
+        let queue = self.clone();
+        let fallback = target.clone();
+        let watchdog = std::thread::Builder::new().name("Explorer timeout".into()).spawn(move || {
+            if timer.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_err() {
+                drop(timer);
+                shell_thread("shell launch", move || {
+                    fallback.finish(false, &queue.disk);
+                    queue.run();
+                });
+            }
+        });
+        if watchdog.is_err() {
+            target.finish(false, &self.disk);
+            return true;
+        }
+        let opened = target.try_tab(deadline);
+        if done.send(()).is_err() {
+            return false;
+        }
+        target.finish(opened, &self.disk);
+        true
+    }
 }
 
 fn execute(verb: &str, file: &str, parameters: Option<&str>, mask: u32) -> bool {

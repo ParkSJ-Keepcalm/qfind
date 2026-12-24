@@ -271,7 +271,7 @@ fn app_list_input_and_restore() {
         shared.index.write().unwrap().put(seg);
         let searcher = Searcher::start(shared.clone(), jobs::OpenSnapshot::default());
         let (replies, completed) = jobs::Replies::new(shared.clone());
-        let (disk, _disk_stub) = mpsc::channel();
+        let (disk, disk_stub) = mpsc::channel();
         let (desktop, desktop_stub) = mpsc::channel();
         let (rescan, _rescan_stub) = mpsc::channel();
         let settings = Settings { spacious: true, preview: false, history: false, sort: 0, ..Settings::default() };
@@ -280,6 +280,19 @@ fn app_list_input_and_restore() {
         assert!(!hwnd.is_null());
         let u = ui().unwrap();
         let list = u.list;
+        let tools = GetSubMenu(GetMenu(hwnd), 3);
+        let tabs_checked = || GetMenuState(tools, ID_EXPLORER_TABS as u32, MF_BYCOMMAND) & MF_CHECKED != 0;
+        assert!(tabs_checked());
+        for enabled in [false, true] {
+            SendMessageW(hwnd, WM_COMMAND, ID_EXPLORER_TABS, 0);
+            assert_eq!(tabs_checked(), enabled);
+            assert_eq!(u.settings.borrow().explorer_tabs, enabled);
+            let saved = disk_stub.try_iter().filter_map(|job| match job {
+                jobs::Disk::Settings(s) => Some(s.explorer_tabs),
+                _ => None,
+            }).last();
+            assert_eq!(saved, Some(enabled));
+        }
         let wait = Instant::now();
         while u.searcher.done.lock().unwrap().is_none() {
             assert!(wait.elapsed() < Duration::from_secs(5));
@@ -315,9 +328,26 @@ fn app_list_input_and_restore() {
         assert!(key(u.edit, VK_DOWN));
         assert_eq!(GetFocus(), list);
         assert_eq!(selected_index(&u), Some(0));
+        // A folder row opens the folder itself. Ctrl+Enter reveals it in its parent.
+        use jobs::{OpenTarget, Shell};
+        assert!(matches!(open_job(&u, false),
+            Some(Shell::Open { target: OpenTarget::Item(path, 0), tabs: true })
+                if path == r"C:\qfind-uia-fixture"));
+        assert!(matches!(open_job(&u, true),
+            Some(Shell::Open { target: OpenTarget::Location(_), tabs: true })));
+        SendMessageW(hwnd, WM_COMMAND, ID_EXPLORER_TABS, 0);
+        for location in [false, true] {
+            assert!(matches!(open_job(&u, location), Some(Shell::Open { tabs: false, .. })));
+        }
+        SendMessageW(hwnd, WM_COMMAND, ID_EXPLORER_TABS, 0);
         assert!(!key(list, VK_DOWN));
         SendMessageW(list, WM_KEYDOWN, VK_DOWN as usize, 0);
         assert_eq!(selected_index(&u), Some(1));
+        assert!(matches!(open_job(&u, false),
+            Some(Shell::Open { target: OpenTarget::Item(_, 0), tabs: false })));
+        assert!(matches!(open_job(&u, true),
+            Some(Shell::Open { target: OpenTarget::Location(path), tabs: true })
+                if path == r"C:\qfind-uia-fixture\alpha.txt"));
         let mut keys = [0; 256];
         assert_ne!(GetKeyboardState(keys.as_mut_ptr()), 0);
         let mut ctrl = keys;

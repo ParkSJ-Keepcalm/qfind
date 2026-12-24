@@ -25,6 +25,7 @@ pub struct Settings {
     pub preview: bool,
     pub highlight: bool,
     pub history: bool,
+    pub explorer_tabs: bool,
     pub filters: usize,
     pub sort: usize,
     pub descending: bool,
@@ -61,6 +62,7 @@ impl Default for Settings {
             preview: false,
             highlight: true,
             history: true,
+            explorer_tabs: true,
             filters: 0,
             sort: 0,
             descending: false,
@@ -114,6 +116,7 @@ impl Settings {
                 "hidden" => s.hidden = v.parse().unwrap_or(s.hidden),
                 "highlight" => s.highlight = v.parse().unwrap_or(s.highlight),
                 "history" => s.history = v.parse().unwrap_or(s.history),
+                "explorer_tabs" => s.explorer_tabs = v.parse().unwrap_or(s.explorer_tabs),
                 "panel" => s.panel = v.parse().unwrap_or(s.panel),
                 "preview" => s.preview = v.parse().unwrap_or(s.preview),
                 "filters" => s.filters = v.parse().unwrap_or(s.filters),
@@ -170,6 +173,7 @@ impl Settings {
         let _ = writeln!(text, "hidden={}", self.hidden);
         let _ = writeln!(text, "highlight={}", self.highlight);
         let _ = writeln!(text, "history={}", self.history);
+        let _ = writeln!(text, "explorer_tabs={}", self.explorer_tabs);
         let _ = writeln!(text, "panel={}", self.panel);
         let _ = writeln!(text, "preview={}", self.preview);
         let _ = writeln!(text, "filters={}", self.filters);
@@ -201,6 +205,8 @@ fn settings_round_trip() {
     assert!(!s.cloud_live);
     assert!(!s.preview);
     assert!(!Settings::parse("preview=invalid").preview);
+    assert!(s.explorer_tabs);
+    assert!(Settings::parse("explorer_tabs=invalid").explorer_tabs);
     // A value saved by 0.2.0 must not switch the watch back on.
     assert!(!Settings::parse("cloud_live=true").cloud_live);
     assert!(Settings::parse("cloud_live2=true").cloud_live);
@@ -223,8 +229,10 @@ fn settings_round_trip() {
     s.hidden = 6;
     s.highlight = false;
     s.history = false;
+    s.explorer_tabs = false;
     s.preview = true;
     let encoded = s.encode();
     assert!(Settings::parse(&encoded).preview);
+    assert!(!Settings::parse(&encoded).explorer_tabs);
     assert_eq!(Settings::parse(&encoded).encode(), encoded);
 }
